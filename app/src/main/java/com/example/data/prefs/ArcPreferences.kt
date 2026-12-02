@@ -27,21 +27,21 @@ enum class MaleVoicePreset(
     WARM_COMPANION(
         geminiVoiceName = "Orus",
         elevenLabsVoiceId = "nPczCjzI2devNBz1zQrb", // Brian
-        deepBassPitchMultiplier = 0.92f,
+        deepBassPitchMultiplier = 0.86f,
         label = "Warm Companion",
         subtitle = "Deep, relaxed & warm human tone (Orus / Brian)"
     ),
     BRITISH_JARVIS(
         geminiVoiceName = "Charon",
         elevenLabsVoiceId = "onwK4e9ZLuTAKqWW03F9", // Daniel
-        deepBassPitchMultiplier = 0.89f,
+        deepBassPitchMultiplier = 0.82f,
         label = "British JARVIS",
         subtitle = "Calm, articulate deep butler poise (Charon / Daniel)"
     ),
     DEEP_BARITONE(
         geminiVoiceName = "Algenib",
         elevenLabsVoiceId = "pNInz6obpgDQGcFmaJgB", // Adam
-        deepBassPitchMultiplier = 0.85f,
+        deepBassPitchMultiplier = 0.78f,
         label = "Deep Baritone",
         subtitle = "Ultra-deep rich bass resonance (Algenib / Adam)"
     )

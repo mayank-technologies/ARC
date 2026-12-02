@@ -439,6 +439,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                     liveEngine.startLiveSession(
                         userName = st.userName.ifBlank { "Friend" },
                         maleVoicePreset = st.maleVoicePreset,
+                        deepBassEnabled = st.deepBassBoostEnabled,
                         scope = viewModelScope,
                         onTranscriptUpdate = { role, text ->
                             viewModelScope.launch {
@@ -681,6 +682,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
     fun setDeepBassBoostEnabled(enabled: Boolean) {
         viewModelScope.launch {
             prefs.setDeepBassBoostEnabled(enabled)
+            liveEngine.updateLiveBassConfig(settings.value.maleVoicePreset, enabled)
             _statusToast.value = if (enabled) "Deep Bass Resonance ON" else "Deep Bass Resonance OFF"
         }
     }

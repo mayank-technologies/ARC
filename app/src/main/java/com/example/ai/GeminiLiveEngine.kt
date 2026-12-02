@@ -5,26 +5,36 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.media.audiofx.Visualizer
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.core.AudioRoutingController
 import com.example.core.ContextDetector
+import com.example.core.DeepBassAudioDsp
 import com.example.data.local.ArcLocalRepository
 import com.example.data.prefs.MaleVoicePreset
 import com.example.data.prefs.VoicePathStatus
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.AudioTranscriptionConfig
-import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.FunctionCallPart
 import com.google.firebase.ai.type.FunctionResponsePart
 import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.InlineData
+import com.google.firebase.ai.type.InlineDataPart
+import com.google.firebase.ai.type.LiveServerContent
+import com.google.firebase.ai.type.LiveServerToolCall
 import com.google.firebase.ai.type.LiveSession
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.SpeechConfig
-import com.google.firebase.ai.type.Transcription
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.liveGenerationConfig
@@ -32,12 +42,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -103,14 +117,29 @@ class GeminiLiveEngine(
     private var outputTranscriptBuffer = StringBuilder()
     private var lastTranscriptTime = 0L
 
+    @Volatile
+    private var liveDeepBassEnabled: Boolean = true
+
+    @Volatile
+    private var liveMalePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS
+
+    @Volatile
+    private var liveOutputEnergy: Float = 0f
+
     private val visionAndChatModel by lazy {
         Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-3.8-flash")
+    }
+
+    fun updateLiveBassConfig(preset: MaleVoicePreset, deepBassEnabled: Boolean) {
+        liveMalePreset = preset
+        liveDeepBassEnabled = deepBassEnabled
     }
 
     @SuppressLint("MissingPermission")
     suspend fun startLiveSession(
         userName: String,
         maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        deepBassEnabled: Boolean = true,
         scope: CoroutineScope,
         onTranscriptUpdate: (role: String, text: String) -> Unit
     ) {
@@ -124,6 +153,8 @@ class GeminiLiveEngine(
         }
 
         stopLiveSession()
+        liveMalePreset = maleVoicePreset
+        liveDeepBassEnabled = deepBassEnabled
         _engineState.value = VoiceEngineState.CONNECTING
         _statusMessage.value = "Connecting to ARC Live HD..."
 
@@ -182,28 +213,9 @@ class GeminiLiveEngine(
             startWaveformVisualizer(scope)
 
             try {
-                connectedSession.startAudioConversation(
-                    functionCallHandler = { call: FunctionCallPart ->
-                        _engineState.value = VoiceEngineState.PROCESSING
-                        toolRegistry.handleFunctionCall(call)
-                    },
-                    transcriptHandler = { input: Transcription?, output: Transcription? ->
-                        input?.text?.takeIf { it.isNotBlank() }?.let { chunk ->
-                            inputTranscriptBuffer.append(chunk)
-                            lastTranscriptTime = System.currentTimeMillis()
-                            _engineState.value = VoiceEngineState.LISTENING
-                        }
-                        output?.text?.takeIf { it.isNotBlank() }?.let { chunk ->
-                            if (inputTranscriptBuffer.isNotBlank()) {
-                                val userSay = inputTranscriptBuffer.toString().trim()
-                                inputTranscriptBuffer.clear()
-                                onTranscriptUpdate("USER", userSay)
-                            }
-                            outputTranscriptBuffer.append(chunk)
-                            lastTranscriptTime = System.currentTimeMillis()
-                            _engineState.value = VoiceEngineState.SPEAKING
-                        }
-                    }
+                runCustomDeepLiveConversation(
+                    session = connectedSession,
+                    onTranscriptUpdate = onTranscriptUpdate
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -215,6 +227,7 @@ class GeminiLiveEngine(
                 _engineState.value = VoiceEngineState.FALLBACK_LIMITED
                 _statusMessage.value = "Live stream interrupted: ${e.localizedMessage ?: "Fallback TTS active"}"
             } finally {
+                liveOutputEnergy = 0f
                 audioRouting.exitLiveVoiceMode()
             }
         } else {
@@ -227,11 +240,286 @@ class GeminiLiveEngine(
         }
     }
 
+    private data class LiveAudioChunk(
+        val generation: Int,
+        val pcmBytes: ByteArray,
+        val baseSampleRate: Int
+    )
+
+    /**
+     * Custom bidirectional Gemini Live audio pipeline replacing the SDK's unpitched player.
+     * - Captures 16kHz echo-canceled mic audio via AudioRecord -> session.sendAudioRealtime()
+     * - Plays received 24kHz PCM chunks through lowered-pitch AudioTrack + DeepBassAudioDsp
+     *   (software chest-bass warmth + BassBoost + multi-band Equalizer)
+     * - Supports instant barge-in queue flush on interruption, tool calling, and live transcripts
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun runCustomDeepLiveConversation(
+        session: LiveSession,
+        onTranscriptUpdate: (role: String, text: String) -> Unit
+    ) = coroutineScope {
+        val audioQueue = Channel<LiveAudioChunk>(capacity = 256)
+        val generation = AtomicInteger(0)
+        val activeTrackRef = java.util.concurrent.atomic.AtomicReference<AudioTrack?>(null)
+
+        val micJob = launch(Dispatchers.IO) {
+            val sampleRate = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(2560)
+            val recorder = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+            var aec: AcousticEchoCanceler? = null
+            var ns: NoiseSuppressor? = null
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                throw IllegalStateException("AudioRecord initialization failed")
+            }
+            if (AcousticEchoCanceler.isAvailable()) {
+                aec = runCatching {
+                    AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+                }.getOrNull()
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                ns = runCatching {
+                    NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                }.getOrNull()
+            }
+
+            val chunkBuffer = ByteArray(1280) // 40ms @ 16kHz 16-bit mono
+            try {
+                recorder.startRecording()
+                while (isActive && liveSession === session) {
+                    val read = recorder.read(chunkBuffer, 0, chunkBuffer.size)
+                    if (read > 0) {
+                        val payload = chunkBuffer.copyOf(read)
+                        if (_engineState.value == VoiceEngineState.LISTENING) {
+                            liveOutputEnergy = (DeepBassAudioDsp.computeNormalizedEnergy(payload) * 0.6f)
+                                .coerceIn(0.10f, 0.72f)
+                        }
+                        session.sendAudioRealtime(InlineData(payload, "audio/pcm"))
+                    } else if (read < 0) {
+                        Log.w(TAG, "AudioRecord read error code: $read")
+                        delay(20L)
+                    }
+                }
+            } finally {
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
+            }
+        }
+
+        val playerJob = launch(Dispatchers.IO) {
+            var track: AudioTrack? = null
+            var effects: DeepBassAudioDsp.AttachedAudioEffects? = null
+            var currentRate = -1
+            var currentBassEnabled = liveDeepBassEnabled
+            var lastGen = generation.get()
+            val filterState = DeepBassAudioDsp.FilterState()
+
+            fun releasePlayer() {
+                effects?.release()
+                effects = null
+                runCatching {
+                    track?.pause()
+                    track?.flush()
+                    track?.stop()
+                    track?.release()
+                }
+                track = null
+                activeTrackRef.set(null)
+                currentRate = -1
+            }
+
+            fun ensurePlayer(targetRate: Int, bassOn: Boolean): AudioTrack {
+                val existing = track
+                if (existing != null && currentRate == targetRate && currentBassEnabled == bassOn) {
+                    return existing
+                }
+                releasePlayer()
+                val minBuf = AudioTrack.getMinBufferSize(
+                    targetRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4800)
+
+                val created = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(targetRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 3)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                if (bassOn) {
+                    effects = DeepBassAudioDsp.attachEffects(created.audioSessionId)
+                }
+                created.play()
+                track = created
+                activeTrackRef.set(created)
+                currentRate = targetRate
+                currentBassEnabled = bassOn
+                filterState.reset()
+                return created
+            }
+
+            try {
+                for (chunk in audioQueue) {
+                    val activeGen = generation.get()
+                    if (chunk.generation != activeGen) {
+                        continue
+                    }
+                    if (lastGen != activeGen) {
+                        filterState.reset()
+                        lastGen = activeGen
+                    }
+                    val bassOn = liveDeepBassEnabled
+                    val preset = liveMalePreset
+                    val targetRate = DeepBassAudioDsp.effectiveSampleRate(
+                        baseSampleRate = chunk.baseSampleRate,
+                        pitchMultiplier = preset.deepBassPitchMultiplier,
+                        deepBassEnabled = bassOn
+                    )
+                    val player = ensurePlayer(targetRate, bassOn)
+                    val outBytes = if (bassOn) {
+                        DeepBassAudioDsp.applyBaritoneWarmth(chunk.pcmBytes, filterState, targetRate)
+                    } else {
+                        chunk.pcmBytes
+                    }
+                    if (chunk.generation == generation.get()) {
+                        player.write(outBytes, 0, outBytes.size)
+                        lastTranscriptTime = System.currentTimeMillis()
+                        liveOutputEnergy = DeepBassAudioDsp.computeNormalizedEnergy(outBytes)
+                    }
+                }
+            } finally {
+                releasePlayer()
+            }
+        }
+
+        val receiveJob = launch {
+            session.receive().collect { message ->
+                when (message) {
+                    is LiveServerContent -> {
+                        if (message.interrupted) {
+                            generation.incrementAndGet()
+                            while (audioQueue.tryReceive().isSuccess) {
+                                // Drain stale buffered audio immediately for crisp barge-in
+                            }
+                            runCatching {
+                                activeTrackRef.get()?.apply {
+                                    pause()
+                                    flush()
+                                    play()
+                                }
+                            }
+                            liveOutputEnergy = 0f
+                            _engineState.value = VoiceEngineState.LISTENING
+                        }
+
+                        message.inputTranscription?.text?.takeIf { it.isNotBlank() }?.let { chunk ->
+                            inputTranscriptBuffer.append(chunk)
+                            lastTranscriptTime = System.currentTimeMillis()
+                            if (_engineState.value != VoiceEngineState.SPEAKING) {
+                                _engineState.value = VoiceEngineState.LISTENING
+                            }
+                        }
+
+                        message.outputTranscription?.text?.takeIf { it.isNotBlank() }?.let { chunk ->
+                            if (inputTranscriptBuffer.isNotBlank()) {
+                                val userSay = inputTranscriptBuffer.toString().trim()
+                                inputTranscriptBuffer.clear()
+                                onTranscriptUpdate("USER", userSay)
+                            }
+                            outputTranscriptBuffer.append(chunk)
+                            lastTranscriptTime = System.currentTimeMillis()
+                            _engineState.value = VoiceEngineState.SPEAKING
+                        }
+
+                        val parts = message.content?.parts.orEmpty()
+                        for (part in parts) {
+                            if (part is InlineDataPart && part.inlineData.isNotEmpty()) {
+                                val baseRate = parseLiveSampleRate(part.mimeType)
+                                val currentGen = generation.get()
+                                audioQueue.send(LiveAudioChunk(currentGen, part.inlineData, baseRate))
+                                lastTranscriptTime = System.currentTimeMillis()
+                                _engineState.value = VoiceEngineState.SPEAKING
+                            }
+                        }
+
+                        if (message.turnComplete || message.generationComplete) {
+                            if (inputTranscriptBuffer.isNotBlank()) {
+                                val userSay = inputTranscriptBuffer.toString().trim()
+                                inputTranscriptBuffer.clear()
+                                onTranscriptUpdate("USER", userSay)
+                            }
+                            if (outputTranscriptBuffer.isNotBlank()) {
+                                val arcSay = outputTranscriptBuffer.toString().trim()
+                                outputTranscriptBuffer.clear()
+                                onTranscriptUpdate("ARC", arcSay)
+                            }
+                        }
+                    }
+
+                    is LiveServerToolCall -> {
+                        _engineState.value = VoiceEngineState.PROCESSING
+                        val calls = message.functionCalls
+                        if (calls.isNotEmpty()) {
+                            val responses = withContext(Dispatchers.IO) {
+                                calls.map { call: FunctionCallPart ->
+                                    val raw = toolRegistry.executeTool(call.name, call.args)
+                                    FunctionResponsePart(raw.name, raw.response, call.id)
+                                }
+                            }
+                            session.sendFunctionResponse(responses)
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            receiveJob.join()
+        } finally {
+            audioQueue.close()
+            micJob.cancel()
+            playerJob.cancel()
+            receiveJob.cancel()
+        }
+    }
+
+    private fun parseLiveSampleRate(mimeType: String?): Int {
+        if (mimeType.isNullOrBlank()) return 24000
+        val match = Regex("""rate=(\d+)""").find(mimeType) ?: return 24000
+        return match.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it in 8000..48000 } ?: 24000
+    }
+
     suspend fun stopLiveSession() {
         waveformJob?.cancel()
         waveformJob = null
+        liveOutputEnergy = 0f
         runCatching { visualizer?.release() }
         visualizer = null
+        runCatching { liveSession?.stopReceiving() }
         runCatching { liveSession?.close() }
         liveSession = null
         audioRouting.exitLiveVoiceMode()
@@ -472,20 +760,20 @@ class GeminiLiveEngine(
                 val activeLevel = when (_engineState.value) {
                     VoiceEngineState.SPEAKING -> {
                         val ttsLv = fallbackTts.waveformLevel.value
+                        val liveLv = liveOutputEnergy
                         // Organic syllable cadence fallback when OS Visualizer is silent on MODE_IN_COMMUNICATION
                         val cadence = (0.20f +
                             0.46f * (0.5f + 0.5f * sin(speechPhase * 1.9f)) * (0.5f + 0.5f * sin(speechPhase * 0.65f + 0.8f)) +
                             0.24f * abs(sin(speechPhase * 3.1f)))
                             .coerceIn(0.16f, 0.92f)
-                        if (fallbackTts.isSpeaking.value) {
-                            maxOf(ttsLv, visLv)
-                        } else if (visLv > 0.08f) {
-                            visLv
-                        } else {
-                            cadence
+                        when {
+                            fallbackTts.isSpeaking.value -> maxOf(ttsLv, visLv)
+                            liveLv > 0.08f -> maxOf(liveLv, visLv)
+                            visLv > 0.08f -> visLv
+                            else -> cadence
                         }
                     }
-                    VoiceEngineState.LISTENING -> maxOf(visLv * 0.5f, 0.16f)
+                    VoiceEngineState.LISTENING -> maxOf(liveOutputEnergy, visLv * 0.5f, 0.16f)
                     VoiceEngineState.PROCESSING -> 0.14f
                     else -> 0.05f
                 }

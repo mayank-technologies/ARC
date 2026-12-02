@@ -5,7 +5,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaPlayer
-import android.media.audiofx.BassBoost
 import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -14,6 +13,7 @@ import android.util.Log
 import com.example.BuildConfig
 import com.example.core.AudioRoutingController
 import com.example.core.ContextDetector
+import com.example.core.DeepBassAudioDsp
 import com.example.data.prefs.MaleVoicePreset
 import com.example.data.prefs.VoicePathStatus
 import com.google.firebase.Firebase
@@ -75,7 +75,7 @@ class FallbackTtsManager(
     private var ttsReady = false
     private var mediaPlayer: MediaPlayer? = null
     private var audioTrack: AudioTrack? = null
-    private var bassBoost: BassBoost? = null
+    private var attachedEffects: DeepBassAudioDsp.AttachedAudioEffects? = null
     private var pulseJob: Job? = null
 
     private val _isSpeaking = MutableStateFlow(false)
@@ -111,7 +111,7 @@ class FallbackTtsManager(
 
         val elevenKey = BuildConfig.ELEVENLABS_API_KEY.trim()
         if (elevenKey.isNotBlank() && !elevenKey.startsWith("MY_")) {
-            val played = tryElevenLabs(spokenText, malePreset.elevenLabsVoiceId, elevenKey, deepBassEnabled, scope)
+            val played = tryElevenLabs(spokenText, malePreset, elevenKey, deepBassEnabled, scope)
             if (played) return
         }
 
@@ -140,11 +140,10 @@ class FallbackTtsManager(
                 modelName = "gemini-3.1-flash-tts-preview",
                 generationConfig = config
             )
-            // Guide Gemini TTS register with Instruction: Text format so style cue shapes pitch without being read aloud
             val directedPrompt = if (deepBassEnabled) {
-                "Say in a very deep, calm, resonant baritone bass voice at a steady composed pace: $text"
+                "Speak in a very deep, heavy, chest-resonant male JARVIS baritone bass voice at a calm, composed pace: $text"
             } else {
-                "Say in a calm, steady male voice: $text"
+                "Speak in a calm, steady male voice: $text"
             }
 
             val response = withTimeout(30_000L) {
@@ -194,11 +193,11 @@ class FallbackTtsManager(
         malePreset: MaleVoicePreset,
         deepBassEnabled: Boolean
     ) = withContext(Dispatchers.IO) {
-        val effectiveRate = if (deepBassEnabled) {
-            (sampleRate * malePreset.deepBassPitchMultiplier).toInt().coerceIn(16000, sampleRate)
-        } else {
-            sampleRate
-        }
+        val effectiveRate = DeepBassAudioDsp.effectiveSampleRate(
+            baseSampleRate = sampleRate,
+            pitchMultiplier = malePreset.deepBassPitchMultiplier,
+            deepBassEnabled = deepBassEnabled
+        )
         val minBuf = AudioTrack.getMinBufferSize(
             effectiveRate,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -224,33 +223,30 @@ class FallbackTtsManager(
             .build()
 
         audioTrack = track
+        releaseAttachedEffects()
         if (deepBassEnabled) {
-            attachBassBoost(track.audioSessionId)
+            attachedEffects = DeepBassAudioDsp.attachEffects(track.audioSessionId)
         }
         audioRouting.requestMediaSpeechFocus()
         _isSpeaking.value = true
 
+        val filterState = DeepBassAudioDsp.FilterState()
         try {
             track.play()
-            val chunkSize = 2400 // ~50ms at 24kHz 16-bit mono
+            val chunkSize = 2400 // ~50-60ms at baritone sample rate 16-bit mono
             var offset = 0
             while (isActive && _isSpeaking.value && offset < pcmBytes.size) {
                 val len = minOf(chunkSize, pcmBytes.size - offset)
-                val written = track.write(pcmBytes, offset, len)
-                if (written <= 0) break
-                offset += written
-
-                var energySum = 0.0
-                var i = offset - written
-                val end = offset - 1
-                while (i < end) {
-                    val sample = ((pcmBytes[i + 1].toInt() shl 8) or (pcmBytes[i].toInt() and 0xFF)).toShort()
-                    energySum += abs(sample.toInt())
-                    i += 2
+                val slice = pcmBytes.copyOfRange(offset, offset + len)
+                val outBytes = if (deepBassEnabled) {
+                    DeepBassAudioDsp.applyBaritoneWarmth(slice, filterState, effectiveRate)
+                } else {
+                    slice
                 }
-                val sampleCount = (written / 2).coerceAtLeast(1)
-                val norm = ((energySum / sampleCount) / 6500.0).toFloat().coerceIn(0.14f, 0.96f)
-                _waveformLevel.value = norm
+                val written = track.write(outBytes, 0, outBytes.size)
+                if (written <= 0) break
+                offset += len
+                _waveformLevel.value = DeepBassAudioDsp.computeNormalizedEnergy(outBytes)
             }
 
             val totalFrames = pcmBytes.size / 2
@@ -263,7 +259,7 @@ class FallbackTtsManager(
             _isSpeaking.value = false
             _waveformLevel.value = 0f
             audioRouting.abandonMediaSpeechFocus()
-            releaseBassBoost()
+            releaseAttachedEffects()
             runCatching {
                 track.pause()
                 track.flush()
@@ -276,37 +272,19 @@ class FallbackTtsManager(
         }
     }
 
-    private fun attachBassBoost(audioSessionId: Int) {
-        releaseBassBoost()
-        runCatching {
-            if (audioSessionId > 0) {
-                bassBoost = BassBoost(0, audioSessionId).apply {
-                    if (strengthSupported) {
-                        setStrength(700.toShort())
-                    }
-                    enabled = true
-                }
-            }
-        }.onFailure {
-            Log.d(TAG, "BassBoost unavailable on device output: ${it.message}")
-        }
-    }
-
-    private fun releaseBassBoost() {
-        runCatching {
-            bassBoost?.enabled = false
-            bassBoost?.release()
-        }
-        bassBoost = null
+    private fun releaseAttachedEffects() {
+        attachedEffects?.release()
+        attachedEffects = null
     }
 
     private suspend fun tryElevenLabs(
         text: String,
-        voiceId: String,
+        malePreset: MaleVoicePreset,
         apiKey: String,
         deepBassEnabled: Boolean,
         scope: CoroutineScope
     ): Boolean = withContext(Dispatchers.IO) {
+        val voiceId = malePreset.elevenLabsVoiceId
         try {
             val url = "https://api.elevenlabs.io/v1/text-to-speech/$voiceId?output_format=mp3_44100_128"
             val payload = JSONObject().apply {
@@ -339,7 +317,7 @@ class FallbackTtsManager(
                 _ttsDiagnostic.value = null
                 _voicePathStatus.value = VoicePathStatus.ELEVENLABS_HD
                 withContext(Dispatchers.Main) {
-                    playMp3File(tempFile, deepBassEnabled, scope)
+                    playMp3File(tempFile, malePreset, deepBassEnabled, scope)
                 }
                 true
             }
@@ -351,7 +329,12 @@ class FallbackTtsManager(
         }
     }
 
-    private suspend fun playMp3File(file: File, deepBassEnabled: Boolean, scope: CoroutineScope) {
+    private suspend fun playMp3File(
+        file: File,
+        malePreset: MaleVoicePreset,
+        deepBassEnabled: Boolean,
+        scope: CoroutineScope
+    ) {
         suspendCancellableCoroutine { cont ->
             try {
                 audioRouting.requestMediaSpeechFocus()
@@ -370,7 +353,7 @@ class FallbackTtsManager(
                         _waveformLevel.value = 0f
                         pulseJob?.cancel()
                         audioRouting.abandonMediaSpeechFocus()
-                        releaseBassBoost()
+                        releaseAttachedEffects()
                         runCatching { file.delete() }
                         it.release()
                         mediaPlayer = null
@@ -381,7 +364,7 @@ class FallbackTtsManager(
                         _waveformLevel.value = 0f
                         pulseJob?.cancel()
                         audioRouting.abandonMediaSpeechFocus()
-                        releaseBassBoost()
+                        releaseAttachedEffects()
                         runCatching { file.delete() }
                         player.release()
                         mediaPlayer = null
@@ -392,10 +375,13 @@ class FallbackTtsManager(
                     if (deepBassEnabled) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                             runCatching {
-                                playbackParams = playbackParams.setPitch(0.86f).setSpeed(0.96f)
+                                playbackParams = playbackParams
+                                    .setPitch(malePreset.deepBassPitchMultiplier.coerceIn(0.76f, 0.90f))
+                                    .setSpeed(0.95f)
                             }
                         }
-                        attachBassBoost(audioSessionId)
+                        releaseAttachedEffects()
+                        attachedEffects = DeepBassAudioDsp.attachEffects(audioSessionId)
                     }
                     start()
                 }
@@ -408,7 +394,7 @@ class FallbackTtsManager(
                 _isSpeaking.value = false
                 pulseJob?.cancel()
                 audioRouting.abandonMediaSpeechFocus()
-                releaseBassBoost()
+                releaseAttachedEffects()
                 if (cont.isActive) cont.resume(Unit)
             }
         }
@@ -442,8 +428,8 @@ class FallbackTtsManager(
 
             if (maleVoice != null) {
                 tts.voice = maleVoice
-                tts.setPitch(if (deepBassEnabled) 0.72f else 0.86f)
-                tts.setSpeechRate(0.92f)
+                tts.setPitch(if (deepBassEnabled) 0.62f else 0.84f)
+                tts.setSpeechRate(0.90f)
                 Log.d(TAG, "Selected offline male Android TTS voice: ${maleVoice.name}")
             } else {
                 val nonFemaleVoice = voices
@@ -459,8 +445,8 @@ class FallbackTtsManager(
                 } else {
                     tts.language = Locale.ENGLISH
                 }
-                tts.setPitch(if (deepBassEnabled) 0.62f else 0.76f)
-                tts.setSpeechRate(0.92f)
+                tts.setPitch(if (deepBassEnabled) 0.54f else 0.74f)
+                tts.setSpeechRate(0.90f)
                 Log.w(TAG, "No explicit male offline TTS voice installed; using deep-pitch fallback.")
             }
 
@@ -518,7 +504,7 @@ class FallbackTtsManager(
         _isSpeaking.value = false
         _waveformLevel.value = 0f
         audioRouting.abandonMediaSpeechFocus()
-        releaseBassBoost()
+        releaseAttachedEffects()
         runCatching {
             audioTrack?.pause()
             audioTrack?.flush()
