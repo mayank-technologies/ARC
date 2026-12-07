@@ -71,6 +71,7 @@ class FallbackTtsManager(
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
+    private val stateLock = Any()
     private var androidTts: TextToSpeech? = null
     private var ttsReady = false
     private var mediaPlayer: MediaPlayer? = null
@@ -101,7 +102,7 @@ class FallbackTtsManager(
 
     suspend fun speak(
         text: String,
-        malePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        malePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
         deepBassEnabled: Boolean = true,
         scope: CoroutineScope
     ) {
@@ -115,13 +116,13 @@ class FallbackTtsManager(
             if (played) return
         }
 
-        // Primary zero-key online path: Gemini 3.1 Flash TTS Male (Orus / Charon / Algenib)
+        // Primary zero-key online path: Gemini 3.1 Flash TTS Male (Algenib / Charon / Orus)
         val geminiPlayed = tryGeminiTtsMale(spokenText, malePreset, deepBassEnabled)
         if (geminiPlayed) return
 
-        // Offline / last-resort fallback: Strict Male-only Android native TextToSpeech
+        // Offline / last-resort fallback: Strict Male-only Android native TextToSpeech via DeepBassAudioDsp
         _voicePathStatus.value = VoicePathStatus.DEVICE_TTS_FALLBACK
-        speakWithMaleAndroidTts(spokenText, deepBassEnabled, scope)
+        speakWithMaleAndroidTts(spokenText, malePreset, deepBassEnabled, scope)
     }
 
     private suspend fun tryGeminiTtsMale(
@@ -141,9 +142,9 @@ class FallbackTtsManager(
                 generationConfig = config
             )
             val directedPrompt = if (deepBassEnabled) {
-                "Speak in a very deep, heavy, chest-resonant male JARVIS baritone bass voice at a calm, composed pace: $text"
+                "Speak in an ultra-deep, heavy, authoritative movie JARVIS bass baritone chest voice with slow, steady resonance and zero high-pitched inflection: $text"
             } else {
-                "Speak in a calm, steady male voice: $text"
+                "Speak in a calm, steady deep male voice: $text"
             }
 
             val response = withTimeout(30_000L) {
@@ -170,7 +171,6 @@ class FallbackTtsManager(
             _ttsDiagnostic.value = null
             _voicePathStatus.value = VoicePathStatus.GEMINI_TTS_MALE
             playPcmAudio(pcmBytes, sampleRate, malePreset, deepBassEnabled)
-            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -192,7 +192,7 @@ class FallbackTtsManager(
         sampleRate: Int,
         malePreset: MaleVoicePreset,
         deepBassEnabled: Boolean
-    ) = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(Dispatchers.IO) {
         val effectiveRate = DeepBassAudioDsp.effectiveSampleRate(
             baseSampleRate = sampleRate,
             pitchMultiplier = malePreset.deepBassPitchMultiplier,
@@ -204,28 +204,38 @@ class FallbackTtsManager(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4800)
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(effectiveRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(effectiveRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: return@withContext false
 
-        audioTrack = track
-        releaseAttachedEffects()
-        if (deepBassEnabled) {
-            attachedEffects = DeepBassAudioDsp.attachEffects(track.audioSessionId)
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            Log.w(TAG, "AudioTrack failed to initialize at $effectiveRate Hz")
+            return@withContext false
+        }
+
+        synchronized(stateLock) {
+            audioTrack = track
+            releaseAttachedEffectsLocked()
+            if (deepBassEnabled) {
+                attachedEffects = DeepBassAudioDsp.attachEffects(track.audioSessionId)
+            }
         }
         audioRouting.requestMediaSpeechFocus()
         _isSpeaking.value = true
@@ -255,24 +265,32 @@ class FallbackTtsManager(
                 delay(30L)
                 drainWaitMs += 30L
             }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioTrack PCM playback error: ${e.message}")
+            false
         } finally {
             _isSpeaking.value = false
             _waveformLevel.value = 0f
             audioRouting.abandonMediaSpeechFocus()
-            releaseAttachedEffects()
+            synchronized(stateLock) {
+                releaseAttachedEffectsLocked()
+                if (audioTrack === track) {
+                    audioTrack = null
+                }
+            }
             runCatching {
                 track.pause()
                 track.flush()
                 track.stop()
                 track.release()
             }
-            if (audioTrack === track) {
-                audioTrack = null
-            }
         }
     }
 
-    private fun releaseAttachedEffects() {
+    private fun releaseAttachedEffectsLocked() {
         attachedEffects?.release()
         attachedEffects = null
     }
@@ -291,9 +309,9 @@ class FallbackTtsManager(
                 put("text", text)
                 put("model_id", "eleven_multilingual_v2")
                 put("voice_settings", JSONObject().apply {
-                    put("stability", 0.45)
-                    put("similarity_boost", 0.78)
-                    put("style", 0.08)
+                    put("stability", 0.56)
+                    put("similarity_boost", 0.84)
+                    put("style", 0.05)
                     put("use_speaker_boost", true)
                 })
             }.toString()
@@ -353,10 +371,12 @@ class FallbackTtsManager(
                         _waveformLevel.value = 0f
                         pulseJob?.cancel()
                         audioRouting.abandonMediaSpeechFocus()
-                        releaseAttachedEffects()
+                        synchronized(stateLock) {
+                            releaseAttachedEffectsLocked()
+                            if (mediaPlayer === it) mediaPlayer = null
+                        }
                         runCatching { file.delete() }
-                        it.release()
-                        mediaPlayer = null
+                        runCatching { it.release() }
                         if (cont.isActive) cont.resume(Unit)
                     }
                     setOnErrorListener { player, _, _ ->
@@ -364,10 +384,12 @@ class FallbackTtsManager(
                         _waveformLevel.value = 0f
                         pulseJob?.cancel()
                         audioRouting.abandonMediaSpeechFocus()
-                        releaseAttachedEffects()
+                        synchronized(stateLock) {
+                            releaseAttachedEffectsLocked()
+                            if (mediaPlayer === player) mediaPlayer = null
+                        }
                         runCatching { file.delete() }
-                        player.release()
-                        mediaPlayer = null
+                        runCatching { player.release() }
                         if (cont.isActive) cont.resume(Unit)
                         true
                     }
@@ -376,17 +398,20 @@ class FallbackTtsManager(
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                             runCatching {
                                 playbackParams = playbackParams
-                                    .setPitch(malePreset.deepBassPitchMultiplier.coerceIn(0.76f, 0.90f))
-                                    .setSpeed(0.95f)
+                                    .setPitch(malePreset.deepBassPitchMultiplier.coerceIn(0.66f, 0.86f))
+                                    .setSpeed(0.93f)
                             }
                         }
-                        releaseAttachedEffects()
-                        attachedEffects = DeepBassAudioDsp.attachEffects(audioSessionId)
+                        synchronized(stateLock) {
+                            releaseAttachedEffectsLocked()
+                            attachedEffects = DeepBassAudioDsp.attachEffects(audioSessionId)
+                        }
                     }
                     start()
                 }
-                mediaPlayer = mp
+                synchronized(stateLock) { mediaPlayer = mp }
                 cont.invokeOnCancellation {
+                    runCatching { file.delete() }
                     stop()
                 }
             } catch (e: Exception) {
@@ -394,7 +419,8 @@ class FallbackTtsManager(
                 _isSpeaking.value = false
                 pulseJob?.cancel()
                 audioRouting.abandonMediaSpeechFocus()
-                releaseAttachedEffects()
+                synchronized(stateLock) { releaseAttachedEffectsLocked() }
+                runCatching { file.delete() }
                 if (cont.isActive) cont.resume(Unit)
             }
         }
@@ -402,6 +428,7 @@ class FallbackTtsManager(
 
     private suspend fun speakWithMaleAndroidTts(
         text: String,
+        malePreset: MaleVoicePreset,
         deepBassEnabled: Boolean,
         scope: CoroutineScope
     ) {
@@ -413,73 +440,128 @@ class FallbackTtsManager(
         }
         if (!ttsReady) return
 
-        withContext(Dispatchers.Main) {
-            audioRouting.requestMediaSpeechFocus()
-            tts.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
+        val tempWavFile = File(context.cacheDir, "arc_offline_tts_${System.currentTimeMillis()}.wav")
+        try {
+            val maleVoiceFound = withContext(Dispatchers.Main) {
+                val voices = runCatching { tts.voices.orEmpty() }.getOrDefault(emptySet())
+                val defaultLang = Locale.getDefault().language
+                val maleVoice = selectMaleAndroidVoice(voices, defaultLang)
 
-            val voices = runCatching { tts.voices.orEmpty() }.getOrDefault(emptySet())
-            val defaultLang = Locale.getDefault().language
-            val maleVoice = selectMaleAndroidVoice(voices, defaultLang)
-
-            if (maleVoice != null) {
-                tts.voice = maleVoice
-                tts.setPitch(if (deepBassEnabled) 0.62f else 0.84f)
-                tts.setSpeechRate(0.90f)
-                Log.d(TAG, "Selected offline male Android TTS voice: ${maleVoice.name}")
-            } else {
-                val nonFemaleVoice = voices
-                    .filter { !isKnownFemaleVoice(it.name, it.features) }
-                    .sortedWith(
-                        compareByDescending<AndroidTtsVoice> { it.locale.language == defaultLang || it.locale.language == "en" }
-                            .thenByDescending { it.quality }
-                            .thenBy { it.isNetworkConnectionRequired }
-                    )
-                    .firstOrNull()
-                if (nonFemaleVoice != null) {
-                    tts.voice = nonFemaleVoice
+                if (maleVoice != null) {
+                    tts.voice = maleVoice
+                    Log.d(TAG, "Selected offline male Android TTS voice: ${maleVoice.name}")
+                    true
                 } else {
-                    tts.language = Locale.ENGLISH
-                }
-                tts.setPitch(if (deepBassEnabled) 0.54f else 0.74f)
-                tts.setSpeechRate(0.90f)
-                Log.w(TAG, "No explicit male offline TTS voice installed; using deep-pitch fallback.")
-            }
-
-            suspendCancellableCoroutine { cont ->
-                val utteranceId = UUID.randomUUID().toString()
-                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {
-                        _isSpeaking.value = true
-                        startEnvelopePulse(scope)
+                    val nonFemaleVoice = voices
+                        .filter { !isKnownFemaleVoice(it.name, it.features) }
+                        .sortedWith(
+                            compareByDescending<AndroidTtsVoice> { it.locale.language == defaultLang || it.locale.language == "en" }
+                                .thenByDescending { it.quality }
+                                .thenBy { it.isNetworkConnectionRequired }
+                        )
+                        .firstOrNull()
+                    if (nonFemaleVoice != null) {
+                        tts.voice = nonFemaleVoice
+                    } else {
+                        tts.language = Locale.ENGLISH
                     }
-
-                    override fun onDone(id: String?) {
-                        _isSpeaking.value = false
-                        _waveformLevel.value = 0f
-                        pulseJob?.cancel()
-                        audioRouting.abandonMediaSpeechFocus()
-                        if (cont.isActive) cont.resume(Unit)
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) {
-                        _isSpeaking.value = false
-                        _waveformLevel.value = 0f
-                        pulseJob?.cancel()
-                        audioRouting.abandonMediaSpeechFocus()
-                        if (cont.isActive) cont.resume(Unit)
-                    }
-                })
-                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-                cont.invokeOnCancellation {
-                    stop()
+                    Log.w(TAG, "No explicit male offline TTS voice installed; using deep-pitch fallback.")
+                    false
                 }
             }
+
+            // Route offline speech through synthesizeToFile -> DeepBassAudioDsp for real sub-bass & zero robotic artifacts
+            val synthSuccess = runCatching {
+                withTimeout(7_000L) {
+                    withContext(Dispatchers.Main) {
+                        tts.setPitch(if (deepBassEnabled) 0.84f else 0.92f)
+                        tts.setSpeechRate(0.93f)
+                        suspendCancellableCoroutine { cont ->
+                            val utteranceId = UUID.randomUUID().toString()
+                            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                override fun onStart(id: String?) {}
+                                override fun onDone(id: String?) {
+                                    if (cont.isActive) cont.resume(true)
+                                }
+                                @Deprecated("Deprecated in Java")
+                                override fun onError(id: String?) {
+                                    if (cont.isActive) cont.resume(false)
+                                }
+                            })
+                            val res = tts.synthesizeToFile(text, null, tempWavFile, utteranceId)
+                            if (res != TextToSpeech.SUCCESS && cont.isActive) {
+                                cont.resume(false)
+                            }
+                            cont.invokeOnCancellation {
+                                runCatching { tts.stop() }
+                            }
+                        }
+                    }
+                }
+            }.getOrDefault(false)
+
+            val wavPcm = if (synthSuccess && tempWavFile.exists()) {
+                withContext(Dispatchers.IO) {
+                    runCatching { DeepBassAudioDsp.extractMonoPcm16FromWav(tempWavFile.readBytes()) }.getOrNull()
+                }
+            } else {
+                null
+            }
+
+            if (wavPcm != null) {
+                val played = playPcmAudio(wavPcm.pcmBytes, wavPcm.sampleRate, malePreset, deepBassEnabled)
+                if (played) return
+            }
+
+            // Direct speak fallback if synthesizeToFile was unsupported
+            withContext(Dispatchers.Main) {
+                audioRouting.requestMediaSpeechFocus()
+                tts.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                if (maleVoiceFound) {
+                    tts.setPitch(if (deepBassEnabled) 0.50f else 0.78f)
+                } else {
+                    tts.setPitch(if (deepBassEnabled) 0.45f else 0.70f)
+                }
+                tts.setSpeechRate(if (deepBassEnabled) 0.86f else 0.92f)
+
+                suspendCancellableCoroutine { cont ->
+                    val utteranceId = UUID.randomUUID().toString()
+                    tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(id: String?) {
+                            _isSpeaking.value = true
+                            startEnvelopePulse(scope)
+                        }
+
+                        override fun onDone(id: String?) {
+                            _isSpeaking.value = false
+                            _waveformLevel.value = 0f
+                            pulseJob?.cancel()
+                            audioRouting.abandonMediaSpeechFocus()
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(id: String?) {
+                            _isSpeaking.value = false
+                            _waveformLevel.value = 0f
+                            pulseJob?.cancel()
+                            audioRouting.abandonMediaSpeechFocus()
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                    })
+                    tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                    cont.invokeOnCancellation {
+                        stop()
+                    }
+                }
+            }
+        } finally {
+            runCatching { tempWavFile.delete() }
         }
     }
 
@@ -504,19 +586,25 @@ class FallbackTtsManager(
         _isSpeaking.value = false
         _waveformLevel.value = 0f
         audioRouting.abandonMediaSpeechFocus()
-        releaseAttachedEffects()
-        runCatching {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.stop()
-            audioTrack?.release()
+        val trackToStop: AudioTrack?
+        val playerToStop: MediaPlayer?
+        synchronized(stateLock) {
+            releaseAttachedEffectsLocked()
+            trackToStop = audioTrack
+            audioTrack = null
+            playerToStop = mediaPlayer
+            mediaPlayer = null
         }
-        audioTrack = null
         runCatching {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
+            trackToStop?.pause()
+            trackToStop?.flush()
+            trackToStop?.stop()
+            trackToStop?.release()
         }
-        mediaPlayer = null
+        runCatching {
+            playerToStop?.stop()
+            playerToStop?.release()
+        }
         runCatching { androidTts?.stop() }
     }
 

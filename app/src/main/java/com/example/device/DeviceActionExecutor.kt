@@ -34,9 +34,11 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "DeviceActionExecutor"
 private const val ACTION_ARC_SMS_SENT = "com.example.arc.SMS_SENT"
+private val smsRequestCounter = AtomicInteger(100)
 
 sealed class ActionOutcome {
     data class Success(val message: String, val detail: String = "") : ActionOutcome()
@@ -392,7 +394,8 @@ class DeviceActionExecutor(
         }
 
         val sentDeferred = CompletableDeferred<Int>()
-        val actionName = "${ACTION_ARC_SMS_SENT}_${System.currentTimeMillis()}"
+        val reqSeq = smsRequestCounter.incrementAndGet()
+        val actionName = "${ACTION_ARC_SMS_SENT}_${System.currentTimeMillis()}_$reqSeq"
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (!sentDeferred.isCompleted) {
@@ -402,6 +405,16 @@ class DeviceActionExecutor(
         }
 
         return try {
+            @Suppress("DEPRECATION")
+            val smsManager: SmsManager? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(SmsManager::class.java) ?: SmsManager.getDefault()
+            } else {
+                SmsManager.getDefault()
+            }
+            if (smsManager == null) {
+                return ActionOutcome.Failure("SMS service is unavailable on this device. Message was NOT sent.")
+            }
+
             ContextCompat.registerReceiver(
                 context,
                 receiver,
@@ -411,17 +424,10 @@ class DeviceActionExecutor(
 
             val sentPi = PendingIntent.getBroadcast(
                 context,
-                (System.currentTimeMillis() and 0x7FFFFFFF).toInt(),
+                reqSeq,
                 Intent(actionName).setPackage(context.packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-
-            val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(SmsManager::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                SmsManager.getDefault()
-            }
 
             val parts = smsManager.divideMessage(body)
             if (parts.size > 1) {
@@ -573,13 +579,22 @@ class DeviceActionExecutor(
     }
 
     fun openBluetoothSettings(): ActionOutcome {
-        val btMgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val state = if (btMgr.adapter?.isEnabled == true) "currently ON" else "currently OFF"
-        val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            val btMgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val enabled = runCatching { btMgr?.adapter?.isEnabled }.getOrNull()
+            val state = when (enabled) {
+                true -> "currently ON"
+                false -> "currently OFF"
+                null -> "ready"
+            }
+            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            ActionOutcome.NeedsUserAction("Bluetooth is $state. Opened Bluetooth settings for you.")
+        } catch (e: Exception) {
+            ActionOutcome.Failure("Unable to open Bluetooth settings: ${e.localizedMessage}")
         }
-        context.startActivity(intent)
-        return ActionOutcome.NeedsUserAction("Bluetooth is $state. Opened Bluetooth settings for you.")
     }
 
     fun adjustVolume(direction: String): ActionOutcome {

@@ -27,6 +27,7 @@ import com.example.core.ArcFloatingOrbController
 import com.example.core.AudioRoutingController
 import com.example.core.ContextDetector
 import com.example.core.JarvisSystemFeatures
+import com.example.core.PendingServiceQueue
 import com.example.core.ProactiveAlertMonitor
 import com.example.core.SystemDiagnosticsSnapshot
 import com.example.data.local.ArcDatabase
@@ -120,8 +121,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                 setFloatingOrbEnabled(enable)
             }
             effect.setArmedState?.let { armed ->
-                if (armed) ensureForegroundServiceBound()
-                fgService?.setAntiTheftArmed(armed)
+                setAntiTheftArmed(armed)
             }
             if (effect.showDiagnosticsHud) {
                 viewModelScope.launch {
@@ -211,6 +211,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
     private val _showDiagnosticsSheet = MutableStateFlow(false)
     val showDiagnosticsSheet = _showDiagnosticsSheet.asStateFlow()
 
+    private val pendingServiceQueue = PendingServiceQueue()
     private var fgService: ArcForegroundService? = null
     private var serviceBound = false
     private var liveSessionJob: Job? = null
@@ -224,18 +225,31 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun isCurrentlyOnline(): Boolean = onlineTarget ?: settings.value.isOnline
 
-    private val serviceConnection = object : ServiceConnection {
+    private val serviceConnection: ServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as? ArcForegroundService.LocalBinder ?: return
             val svc = binder.getService()
             fgService = svc
             serviceBound = true
 
+            val queued = pendingServiceQueue.drainAll()
+
             viewModelScope.launch {
                 val st = settings.value
-                // Sync foreground service strictly to persisted manual mic / guard state
+                // Sync foreground service strictly to persisted manual mic / guard state + queued commands
                 svc.updateMicActive(!st.isMicMuted)
-                svc.setAntiTheftArmed(st.antiTheftArmed)
+                val targetArmed = queued.antiTheftArmed ?: st.antiTheftArmed
+                if (queued.stopSiren) {
+                    svc.stopSiren()
+                }
+                svc.setAntiTheftArmed(targetArmed)
+                queued.edgeGlow?.let { (vis, speaking) ->
+                    svc.setEdgeGlow(vis, speaking)
+                }
+                queued.screenShare?.let { req ->
+                    svc.startScreenSharing(req.resultCode, req.data)
+                    _isScreenSharing.value = true
+                }
             }
 
             viewModelScope.launch {
@@ -254,6 +268,11 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         is ServiceEvent.ScreenShareStopped -> {
                             _isScreenSharing.value = false
+                            if (serviceBound && settings.value.isMicMuted && !settings.value.antiTheftArmed) {
+                                runCatching { appContext.unbindService(serviceConnection) }
+                                serviceBound = false
+                                fgService = null
+                            }
                         }
                     }
                 }
@@ -279,6 +298,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
         observeFloatingOrbSync()
         observeProactiveAlerts()
         viewModelScope.launch(Dispatchers.IO) {
+            prefs.ensureDeepBaritoneDefaultMigrated()
             repository.ensureDefaultProtocols()
         }
     }
@@ -323,7 +343,13 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             voiceState.collect { state ->
                 val showGlow = state == VoiceEngineState.LISTENING || state == VoiceEngineState.SPEAKING
-                fgService?.setEdgeGlow(showGlow, state == VoiceEngineState.SPEAKING)
+                val speaking = state == VoiceEngineState.SPEAKING
+                val svc = fgService
+                if (svc != null) {
+                    svc.setEdgeGlow(showGlow, speaking)
+                } else if (showGlow) {
+                    pendingServiceQueue.enqueueEdgeGlow(true, speaking)
+                }
             }
         }
     }
@@ -348,7 +374,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                 repository.addMessage("ARC", alert.message, "FACTUAL")
                 _statusToast.value = alert.message
                 if (isCurrentlyOnline()) {
-                    fallbackTts.speak(alert.message, st.maleVoicePreset, st.deepBassBoostEnabled, viewModelScope)
+                    liveEngine.speakViaFallbackTtsWithGate(alert.message, st.maleVoicePreset, st.deepBassBoostEnabled, viewModelScope)
                 }
             }
         }
@@ -497,7 +523,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                 repository.addMessage("ARC", msg, "FACTUAL")
                 if (speakReply) {
                     val st = settings.value
-                    fallbackTts.speak(msg, st.maleVoicePreset, st.deepBassBoostEnabled, this)
+                    liveEngine.speakViaFallbackTtsWithGate(msg, st.maleVoicePreset, st.deepBassBoostEnabled, this)
                 }
                 return@launch
             }
@@ -508,7 +534,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                 repository.addMessage("ARC", msg, "FACTUAL")
                 if (speakReply) {
                     val st = settings.value
-                    fallbackTts.speak(msg, st.maleVoicePreset, st.deepBassBoostEnabled, this)
+                    liveEngine.speakViaFallbackTtsWithGate(msg, st.maleVoicePreset, st.deepBassBoostEnabled, this)
                 }
                 return@launch
             }
@@ -520,7 +546,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                     _statusToast.value = warn
                     repository.addMessage("ARC", warn, "FACTUAL")
                     if (speakReply) {
-                        fallbackTts.speak(warn, st.maleVoicePreset, st.deepBassBoostEnabled, this)
+                        liveEngine.speakViaFallbackTtsWithGate(warn, st.maleVoicePreset, st.deepBassBoostEnabled, this)
                     }
                 }
             }
@@ -558,7 +584,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                         repository.addMessage("ARC", fallbackMsg, "EMPATHETIC")
                         _statusToast.value = errText
                         if (speakReply) {
-                            fallbackTts.speak("Sorry, I couldn't connect right now.", st.maleVoicePreset, st.deepBassBoostEnabled, this)
+                            liveEngine.speakViaFallbackTtsWithGate("Sorry, I couldn't connect right now.", st.maleVoicePreset, st.deepBassBoostEnabled, this)
                         }
                     }
                 )
@@ -633,7 +659,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
             val spokenGreeting = "$greeting $name, main आर्क online hoon."
             repository.addMessage("ARC", displayGreeting, "GREETING")
             if (!isActive || !isCurrentlyOnline()) return@launch
-            fallbackTts.speak(spokenGreeting, st.maleVoicePreset, st.deepBassBoostEnabled, this)
+            liveEngine.speakViaFallbackTtsWithGate(spokenGreeting, st.maleVoicePreset, st.deepBassBoostEnabled, this)
 
             val newsHinglish = newsDeferred.await()
             val weatherSnap = weatherDeferred.await()
@@ -665,13 +691,14 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
             val briefingText = "$newsPart$weatherPart$taskPart".trim()
             repository.addMessage("ARC", briefingText, "FACTUAL")
             if (!isActive || !isCurrentlyOnline()) return@launch
-            fallbackTts.speak(briefingText, st.maleVoicePreset, st.deepBassBoostEnabled, this)
+            liveEngine.speakViaFallbackTtsWithGate(briefingText, st.maleVoicePreset, st.deepBassBoostEnabled, this)
         }
     }
 
     fun setMaleVoicePreset(preset: MaleVoicePreset) {
         viewModelScope.launch {
             prefs.setMaleVoicePreset(preset)
+            liveEngine.updateLiveBassConfig(preset, settings.value.deepBassBoostEnabled)
             if (!settings.value.isMicMuted) {
                 delay(120L)
                 setMicActive(true)
@@ -691,7 +718,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val st = settings.value
             val name = st.userName.ifBlank { "Sir" }
-            fallbackTts.speak(
+            liveEngine.speakViaFallbackTtsWithGate(
                 "Systems check ready, $name. Main आर्क hoon, aapka deep male JARVIS assistant.",
                 st.maleVoicePreset,
                 st.deepBassBoostEnabled,
@@ -771,18 +798,40 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
     fun setAntiTheftArmed(armed: Boolean) {
         viewModelScope.launch {
             prefs.setAntiTheftArmed(armed)
-            if (armed) ensureForegroundServiceBound()
-            fgService?.setAntiTheftArmed(armed)
+            val svc = fgService
+            if (svc != null) {
+                svc.setAntiTheftArmed(armed)
+                if (!armed && settings.value.isMicMuted && !_isScreenSharing.value && serviceBound) {
+                    runCatching { appContext.unbindService(serviceConnection) }
+                    serviceBound = false
+                    fgService = null
+                }
+            } else if (armed) {
+                pendingServiceQueue.enqueueAntiTheftArmed(true)
+                ensureForegroundServiceBound()
+            } else {
+                pendingServiceQueue.enqueueAntiTheftArmed(false)
+            }
             if (!armed) _antiTheftAlert.value = null
         }
     }
 
     fun stopAntiTheftSiren() {
-        fgService?.stopSiren()
+        val svc = fgService
+        if (svc != null) {
+            svc.stopSiren()
+            svc.setAntiTheftArmed(false)
+        } else {
+            pendingServiceQueue.enqueueStopSiren()
+        }
         _antiTheftAlert.value = null
         viewModelScope.launch {
             prefs.setAntiTheftArmed(false)
-            fgService?.setAntiTheftArmed(false)
+            if (serviceBound && settings.value.isMicMuted && !_isScreenSharing.value) {
+                runCatching { appContext.unbindService(serviceConnection) }
+                serviceBound = false
+                fgService = null
+            }
         }
     }
 
@@ -845,12 +894,19 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startScreenShareSession(resultCode: Int, data: Intent) {
-        ensureForegroundServiceBound()
-        fgService?.startScreenSharing(resultCode, data)
-        _isScreenSharing.value = true
+        val svc = fgService
+        if (svc != null) {
+            svc.startScreenSharing(resultCode, data)
+            _isScreenSharing.value = true
+        } else {
+            pendingServiceQueue.enqueueScreenShare(resultCode, data)
+            ensureForegroundServiceBound()
+            _isScreenSharing.value = true
+        }
     }
 
     fun stopScreenShareSession() {
+        pendingServiceQueue.clearScreenShare()
         fgService?.stopScreenSharing()
         _isScreenSharing.value = false
     }
@@ -909,7 +965,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
             val report = snap.toHinglishReport(st.userName)
             repository.addMessage("ARC", report, "FACTUAL")
             if (speakReport) {
-                fallbackTts.speak(report, st.maleVoicePreset, st.deepBassBoostEnabled, this)
+                liveEngine.speakViaFallbackTtsWithGate(report, st.maleVoicePreset, st.deepBassBoostEnabled, this)
             }
         }
     }
@@ -932,7 +988,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
             _statusToast.value = "${protocol.name} active"
             if (speakConfirmation && !protocol.goStandby) {
                 val st = settings.value
-                fallbackTts.speak(res.spokenHinglishSummary, st.maleVoicePreset, st.deepBassBoostEnabled, this)
+                liveEngine.speakViaFallbackTtsWithGate(res.spokenHinglishSummary, st.maleVoicePreset, st.deepBassBoostEnabled, this)
             }
         }
     }

@@ -122,6 +122,7 @@ class ExternalApis(private val context: Context) {
                 fused.lastLocation
                     .addOnSuccessListener { loc -> if (cont.isActive) cont.resume(loc) }
                     .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    .addOnCanceledListener { if (cont.isActive) cont.resume(null) }
             }
         }
 
@@ -131,6 +132,7 @@ class ExternalApis(private val context: Context) {
                 fused.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts.token)
                     .addOnSuccessListener { loc -> if (cont.isActive) cont.resume(loc) }
                     .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    .addOnCanceledListener { if (cont.isActive) cont.resume(null) }
                 cont.invokeOnCancellation { cts.cancel() }
             }
         }
@@ -422,7 +424,7 @@ class ExternalApis(private val context: Context) {
         )
         val selection = "${CalendarContract.Events.DTSTART} >= ? AND ${CalendarContract.Events.DELETED} = 0"
         val args = arrayOf(now.toString())
-        val sortOrder = "${CalendarContract.Events.DTSTART} ASC LIMIT 1"
+        val sortOrder = "${CalendarContract.Events.DTSTART} ASC"
 
         return try {
             context.contentResolver.query(
@@ -492,37 +494,49 @@ class ExternalApis(private val context: Context) {
      */
     suspend fun translateOnDevice(text: String, targetLangCode: String): Result<String> =
         withContext(Dispatchers.IO) {
-            try {
-                val detected = suspendCancellableCoroutine { cont ->
-                    LanguageIdentification.getClient().identifyLanguage(text)
-                        .addOnSuccessListener { code -> cont.resume(if (code == "und") "en" else code) }
-                        .addOnFailureListener { cont.resume("en") }
+            val langId = LanguageIdentification.getClient()
+            val detected = try {
+                suspendCancellableCoroutine { cont ->
+                    langId.identifyLanguage(text)
+                        .addOnSuccessListener { code -> if (cont.isActive) cont.resume(if (code == "und") "en" else code) }
+                        .addOnFailureListener { if (cont.isActive) cont.resume("en") }
+                        .addOnCanceledListener { if (cont.isActive) cont.resume("en") }
                 }
-                val sourceLang = TranslateLanguage.fromLanguageTag(detected) ?: TranslateLanguage.ENGLISH
-                val targetLang = TranslateLanguage.fromLanguageTag(targetLangCode) ?: TranslateLanguage.HINDI
-                val options = TranslatorOptions.Builder()
-                    .setSourceLanguage(sourceLang)
-                    .setTargetLanguage(targetLang)
-                    .build()
-                val translator = Translation.getClient(options)
+            } finally {
+                runCatching { langId.close() }
+            }
+
+            val sourceLang = TranslateLanguage.fromLanguageTag(detected) ?: TranslateLanguage.ENGLISH
+            val targetLang = TranslateLanguage.fromLanguageTag(targetLangCode) ?: TranslateLanguage.HINDI
+            val options = TranslatorOptions.Builder()
+                .setSourceLanguage(sourceLang)
+                .setTargetLanguage(targetLang)
+                .build()
+            val translator = Translation.getClient(options)
+            try {
                 val downloaded = suspendCancellableCoroutine { cont ->
                     translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                        .addOnSuccessListener { cont.resume(true) }
-                        .addOnFailureListener { cont.resume(false) }
+                        .addOnSuccessListener { if (cont.isActive) cont.resume(true) }
+                        .addOnFailureListener { if (cont.isActive) cont.resume(false) }
+                        .addOnCanceledListener { if (cont.isActive) cont.resume(false) }
                 }
                 if (!downloaded) {
-                    translator.close()
                     return@withContext Result.failure(IllegalStateException("Translation model download failed"))
                 }
-                val translated = suspendCancellableCoroutine<Result<String>> { cont ->
+                suspendCancellableCoroutine { cont ->
                     translator.translate(text)
-                        .addOnSuccessListener { out -> cont.resume(Result.success(out)) }
-                        .addOnFailureListener { err -> cont.resume(Result.failure(err)) }
+                        .addOnSuccessListener { out -> if (cont.isActive) cont.resume(Result.success(out)) }
+                        .addOnFailureListener { err -> if (cont.isActive) cont.resume(Result.failure(err)) }
+                        .addOnCanceledListener {
+                            if (cont.isActive) cont.resume(Result.failure(IllegalStateException("Translation cancelled")))
+                        }
                 }
-                translator.close()
-                translated
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Result.failure(e)
+            } finally {
+                runCatching { translator.close() }
             }
         }
 }

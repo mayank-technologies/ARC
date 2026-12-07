@@ -166,12 +166,19 @@ class ArcReminderReceiver : BroadcastReceiver() {
             .build()
         nm.notify((10000 + id).toInt(), notification)
 
-        // Reschedule if recurring
+        // Retain BroadcastReceiver execution lock until recurring alarm rescheduling finishes
+        val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            val all = ArcDatabase.getInstance(context).reminderDao().getAllEnabled()
-            val match = all.firstOrNull { it.id == id }
-            if (match != null && match.recurrence != "NONE") {
-                ReminderScheduler.schedule(context, match)
+            try {
+                val all = ArcDatabase.getInstance(context).reminderDao().getAllEnabled()
+                val match = all.firstOrNull { it.id == id }
+                if (match != null && match.recurrence != "NONE") {
+                    ReminderScheduler.schedule(context, match)
+                }
+            } catch (e: Exception) {
+                Log.w("ArcReminderReceiver", "Recurring reschedule failed: ${e.message}")
+            } finally {
+                pendingResult.finish()
             }
         }
     }
@@ -180,9 +187,16 @@ class ArcReminderReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+            val pendingResult = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
-                val reminders = ArcDatabase.getInstance(context).reminderDao().getAllEnabled()
-                reminders.forEach { ReminderScheduler.schedule(context, it) }
+                try {
+                    val reminders = ArcDatabase.getInstance(context).reminderDao().getAllEnabled()
+                    reminders.forEach { ReminderScheduler.schedule(context, it) }
+                } catch (e: Exception) {
+                    Log.w("BootReceiver", "Boot reminder restore failed: ${e.message}")
+                } finally {
+                    pendingResult.finish()
+                }
             }
         }
     }

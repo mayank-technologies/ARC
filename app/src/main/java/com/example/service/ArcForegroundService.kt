@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -27,6 +29,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.core.ProactiveAlertMonitor
@@ -110,7 +113,12 @@ class ArcForegroundService : Service(), SensorEventListener {
         overlayManager = ArcEdgeOverlayManager(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         createChannel()
-        registerReceiver(powerDisconnectReceiver, IntentFilter(Intent.ACTION_POWER_DISCONNECTED))
+        ContextCompat.registerReceiver(
+            this,
+            powerDisconnectReceiver,
+            IntentFilter(Intent.ACTION_POWER_DISCONNECTED),
+            ContextCompat.RECEIVER_EXPORTED
+        )
         ProactiveAlertMonitor.acquire(this)
     }
 
@@ -162,19 +170,32 @@ class ArcForegroundService : Service(), SensorEventListener {
 
     private fun promoteToForeground() {
         val notification = buildForegroundNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var type = if (isMicActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else 0
-            if (_isScreenSharing.value) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                var type = 0
+                if (isMicActive && hasMicPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                if (_isScreenSharing.value) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                if (type == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                if (type != 0) {
+                    startForeground(FG_NOTIFICATION_ID, notification, type)
+                } else {
+                    startForeground(FG_NOTIFICATION_ID, notification)
+                }
+            } else {
+                startForeground(FG_NOTIFICATION_ID, notification)
             }
-            if (type == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            }
-            startForeground(FG_NOTIFICATION_ID, notification, type)
-        } else {
-            startForeground(FG_NOTIFICATION_ID, notification)
+        }.onFailure { err ->
+            Log.e(TAG, "promoteToForeground failed: ${err.message}", err)
         }
     }
 
@@ -270,22 +291,33 @@ class ArcForegroundService : Service(), SensorEventListener {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
 
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    runCatching { track.release() }
+                    Log.w(TAG, "Siren AudioTrack failed to initialize")
+                    return@launch
+                }
+
                 track.play()
                 val pcm = ShortArray(bufferSamples)
                 var phase = 0.0
                 var tick = 0
-                while (_isSirenPlaying.value) {
-                    val freq = if (tick % 2 == 0) 960.0 else 680.0
-                    for (i in pcm.indices) {
-                        pcm[i] = (sin(phase) * Short.MAX_VALUE * 0.92).toInt().toShort()
-                        phase += 2.0 * PI * freq / sampleRate
-                        if (phase > 2.0 * PI) phase -= 2.0 * PI
+                try {
+                    while (_isSirenPlaying.value) {
+                        val freq = if (tick % 2 == 0) 960.0 else 680.0
+                        for (i in pcm.indices) {
+                            pcm[i] = (sin(phase) * Short.MAX_VALUE * 0.92).toInt().toShort()
+                            phase += 2.0 * PI * freq / sampleRate
+                            if (phase > 2.0 * PI) phase -= 2.0 * PI
+                        }
+                        track.write(pcm, 0, pcm.size)
+                        tick++
                     }
-                    track.write(pcm, 0, pcm.size)
-                    tick++
+                } finally {
+                    runCatching {
+                        track.stop()
+                        track.release()
+                    }
                 }
-                track.stop()
-                track.release()
             } catch (e: Exception) {
                 Log.e(TAG, "Siren playback error", e)
             }

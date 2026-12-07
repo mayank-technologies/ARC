@@ -44,14 +44,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -117,11 +122,15 @@ class GeminiLiveEngine(
     private var outputTranscriptBuffer = StringBuilder()
     private var lastTranscriptTime = 0L
 
+    private val desiredLiveActive = AtomicBoolean(false)
+    private val ttsGated = AtomicBoolean(false)
+    private val toolResponseMutex = Mutex()
+
     @Volatile
     private var liveDeepBassEnabled: Boolean = true
 
     @Volatile
-    private var liveMalePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS
+    private var liveMalePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE
 
     @Volatile
     private var liveOutputEnergy: Float = 0f
@@ -135,34 +144,33 @@ class GeminiLiveEngine(
         liveDeepBassEnabled = deepBassEnabled
     }
 
+    private fun hasMicPermission(): Boolean = ContextCompat.checkSelfPermission(
+        context, Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
+
     @SuppressLint("MissingPermission")
     suspend fun startLiveSession(
         userName: String,
-        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
         deepBassEnabled: Boolean = true,
         scope: CoroutineScope,
         onTranscriptUpdate: (role: String, text: String) -> Unit
     ) {
-        val hasMic = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) {
+        if (!hasMicPermission()) {
+            desiredLiveActive.set(false)
             _engineState.value = VoiceEngineState.ERROR
             _statusMessage.value = "Microphone permission required for voice session."
             return
         }
 
+        // Clean up any previous session cleanly before marking the new session desired
         stopLiveSession()
+        desiredLiveActive.set(true)
         liveMalePreset = maleVoicePreset
         liveDeepBassEnabled = deepBassEnabled
-        _engineState.value = VoiceEngineState.CONNECTING
-        _statusMessage.value = "Connecting to ARC Live HD..."
 
         val selectedGeminiVoice = maleVoicePreset.geminiVoiceName
         val voiceLabel = "Male • ${maleVoicePreset.label}"
-
-        val memories = repository.getAllMemories().map { it.factText }
-        val systemPrompt = ContextDetector.buildSystemPrompt(userName, memories)
 
         val liveTiers = listOf(
             ModelTier.TIER_0_LIVE_3_1,
@@ -170,74 +178,144 @@ class GeminiLiveEngine(
             ModelTier.TIER_2_NATIVE_STANDARD
         )
 
-        var connectedSession: LiveSession? = null
-        var chosenTier = ModelTier.TIER_0_LIVE_3_1
-        var lastError: Exception? = null
+        var wasConnectedOnce = false
+        var reconnectAttempt = 0
+        var finalLastError: Exception? = null
 
-        for (tier in liveTiers) {
-            try {
-                val liveModel = Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
-                    modelName = tier.modelName,
-                    generationConfig = liveGenerationConfig {
-                        responseModality = ResponseModality.AUDIO
-                        speechConfig = SpeechConfig(voice = Voice(selectedGeminiVoice))
-                        temperature = 0.88f
-                        inputAudioTranscription = AudioTranscriptionConfig()
-                        outputAudioTranscription = AudioTranscriptionConfig()
-                    },
-                    systemInstruction = content { text(systemPrompt) },
-                    tools = toolRegistry.buildTools()
-                )
-                connectedSession = withTimeout(25_000L) {
-                    liveModel.connect()
+        startWaveformVisualizer(scope)
+
+        while (currentCoroutineContext().isActive && desiredLiveActive.get() && hasMicPermission()) {
+            _engineState.value = VoiceEngineState.CONNECTING
+            _statusMessage.value = if (reconnectAttempt == 0) {
+                "Connecting to ARC Live HD..."
+            } else {
+                "Reconnecting ARC Live ($reconnectAttempt/${LiveReconnectPolicy.maxAttemptsFor(wasConnectedOnce)})..."
+            }
+
+            val memories = repository.getAllMemories().map { it.factText }
+            val systemPrompt = ContextDetector.buildSystemPrompt(userName, memories)
+
+            var connectedSession: LiveSession? = null
+            var chosenTier = ModelTier.TIER_0_LIVE_3_1
+            var attemptError: Exception? = null
+
+            for (tier in liveTiers) {
+                if (!desiredLiveActive.get() || !currentCoroutineContext().isActive) break
+                try {
+                    val liveModel = Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
+                        modelName = tier.modelName,
+                        generationConfig = liveGenerationConfig {
+                            responseModality = ResponseModality.AUDIO
+                            speechConfig = SpeechConfig(voice = Voice(selectedGeminiVoice))
+                            temperature = 0.88f
+                            inputAudioTranscription = AudioTranscriptionConfig()
+                            outputAudioTranscription = AudioTranscriptionConfig()
+                        },
+                        systemInstruction = content { text(systemPrompt) },
+                        tools = toolRegistry.buildTools()
+                    )
+                    connectedSession = withTimeout(25_000L) {
+                        liveModel.connect()
+                    }
+                    chosenTier = tier
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "${tier.label} handshake failed: ${e.message}")
+                    attemptError = e
+                    finalLastError = e
                 }
-                chosenTier = tier
+            }
+
+            if (connectedSession != null && desiredLiveActive.get()) {
+                wasConnectedOnce = true
+                val sessionStartedAt = System.currentTimeMillis()
+                liveSession = connectedSession
+                _activeTier.value = chosenTier
+                _voicePathStatus.value = VoicePathStatus.LIVE_HD
+                _engineState.value = VoiceEngineState.LISTENING
+                _statusMessage.value = "${chosenTier.label} • $voiceLabel"
+
+                audioRouting.enterLiveVoiceMode()
+
+                var sessionFailure: Exception? = null
+                try {
+                    runCustomDeepLiveConversation(
+                        session = connectedSession,
+                        onTranscriptUpdate = onTranscriptUpdate
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    sessionFailure = e
+                    Log.w(TAG, "Live audio conversation ended with error: ${e.message}", e)
+                } finally {
+                    liveOutputEnergy = 0f
+                    if (liveSession === connectedSession) {
+                        liveSession = null
+                    }
+                    runCatching { connectedSession.stopReceiving() }
+                    runCatching { connectedSession.close() }
+                    audioRouting.exitLiveVoiceMode()
+                }
+
+                if (!desiredLiveActive.get() || !currentCoroutineContext().isActive) {
+                    return
+                }
+
+                val elapsed = System.currentTimeMillis() - sessionStartedAt
+                reconnectAttempt = LiveReconnectPolicy.nextAttemptCount(reconnectAttempt, elapsed)
+                if (LiveReconnectPolicy.shouldAttemptReconnect(
+                        attemptNumber = reconnectAttempt,
+                        wasConnectedOnce = true,
+                        desiredLiveActive = desiredLiveActive.get(),
+                        hasMicPermission = hasMicPermission()
+                    )
+                ) {
+                    val backoffMs = LiveReconnectPolicy.computeBackoffMs(reconnectAttempt)
+                    Log.i(TAG, "Auto-reconnecting Live session (attempt $reconnectAttempt) in ${backoffMs}ms...")
+                    _engineState.value = VoiceEngineState.CONNECTING
+                    _statusMessage.value = "Connection interrupted — reconnecting ARC Live..."
+                    delay(backoffMs)
+                    continue
+                } else {
+                    finalLastError = sessionFailure ?: attemptError ?: IllegalStateException("Live session closed repeatedly")
+                    break
+                }
+            } else {
+                if (!desiredLiveActive.get() || !currentCoroutineContext().isActive) {
+                    return
+                }
+                reconnectAttempt++
+                if (LiveReconnectPolicy.shouldAttemptReconnect(
+                        attemptNumber = reconnectAttempt,
+                        wasConnectedOnce = wasConnectedOnce,
+                        desiredLiveActive = desiredLiveActive.get(),
+                        hasMicPermission = hasMicPermission()
+                    )
+                ) {
+                    val backoffMs = LiveReconnectPolicy.computeBackoffMs(reconnectAttempt)
+                    Log.i(TAG, "Retrying Live handshake (attempt $reconnectAttempt) in ${backoffMs}ms...")
+                    _engineState.value = VoiceEngineState.CONNECTING
+                    delay(backoffMs)
+                    continue
+                }
+                finalLastError = attemptError ?: finalLastError
                 break
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "${tier.label} handshake failed: ${e.message}")
-                lastError = e
             }
         }
 
-        if (connectedSession != null) {
-            liveSession = connectedSession
-            _activeTier.value = chosenTier
-            _voicePathStatus.value = VoicePathStatus.LIVE_HD
-            _engineState.value = VoiceEngineState.LISTENING
-            _statusMessage.value = "${chosenTier.label} • $voiceLabel"
-
-            // Force wideband speaker/headset routing before Live AudioTrack initializes
-            audioRouting.enterLiveVoiceMode()
-            startWaveformVisualizer(scope)
-
-            try {
-                runCustomDeepLiveConversation(
-                    session = connectedSession,
-                    onTranscriptUpdate = onTranscriptUpdate
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Live audio conversation failed after connect", e)
-                _activeTier.value = ModelTier.TIER_3_TEXT_TTS
-                _voicePathStatus.value = fallbackTts.voicePathStatus.value
-                Log.w(TAG, "Live stream interrupted — falling back to Tier 3 (ElevenLabs / Fallback TTS).")
-                _engineState.value = VoiceEngineState.FALLBACK_LIMITED
-                _statusMessage.value = "Live stream interrupted: ${e.localizedMessage ?: "Fallback TTS active"}"
-            } finally {
-                liveOutputEnergy = 0f
-                audioRouting.exitLiveVoiceMode()
-            }
-        } else {
-            // Tier 3 Fallback: Keep text + ElevenLabs HD operational
-            _activeTier.value = ModelTier.TIER_3_TEXT_TTS
-            _voicePathStatus.value = fallbackTts.voicePathStatus.value
-            Log.w(TAG, "Live tiers unavailable (${lastError?.message}); Tier 3 ElevenLabs/TTS active.")
-            _engineState.value = VoiceEngineState.FALLBACK_LIMITED
-            _statusMessage.value = "Live unavailable — ElevenLabs / Fallback TTS active"
+        if (!desiredLiveActive.get()) {
+            return
         }
+
+        // Exhausted auto-reconnect retries -> keep Tier 3 ElevenLabs/Male TTS active cleanly
+        _activeTier.value = ModelTier.TIER_3_TEXT_TTS
+        _voicePathStatus.value = fallbackTts.voicePathStatus.value
+        Log.w(TAG, "Live tiers unavailable (${finalLastError?.message}); Tier 3 ElevenLabs/TTS active.")
+        _engineState.value = VoiceEngineState.FALLBACK_LIMITED
+        _statusMessage.value = "Live unavailable — Fallback TTS active"
     }
 
     private data class LiveAudioChunk(
@@ -296,9 +374,13 @@ class GeminiLiveEngine(
             val chunkBuffer = ByteArray(1280) // 40ms @ 16kHz 16-bit mono
             try {
                 recorder.startRecording()
-                while (isActive && liveSession === session) {
+                while (isActive && desiredLiveActive.get() && liveSession === session) {
                     val read = recorder.read(chunkBuffer, 0, chunkBuffer.size)
                     if (read > 0) {
+                        // Gate mic upload while fallback TTS speaks so ARC never triggers on its own voice
+                        if (fallbackTts.isSpeaking.value || ttsGated.get()) {
+                            continue
+                        }
                         val payload = chunkBuffer.copyOf(read)
                         if (_engineState.value == VoiceEngineState.LISTENING) {
                             liveOutputEnergy = (DeepBassAudioDsp.computeNormalizedEnergy(payload) * 0.6f)
@@ -355,7 +437,7 @@ class GeminiLiveEngine(
                 val created = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
@@ -369,6 +451,11 @@ class GeminiLiveEngine(
                     .setBufferSizeInBytes(minBuf * 3)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
+
+                if (created.state != AudioTrack.STATE_INITIALIZED) {
+                    runCatching { created.release() }
+                    throw IllegalStateException("Live AudioTrack initialization failed at $targetRate Hz")
+                }
 
                 if (bassOn) {
                     effects = DeepBassAudioDsp.attachEffects(created.audioSessionId)
@@ -481,16 +568,31 @@ class GeminiLiveEngine(
                     }
 
                     is LiveServerToolCall -> {
-                        _engineState.value = VoiceEngineState.PROCESSING
                         val calls = message.functionCalls
                         if (calls.isNotEmpty()) {
-                            val responses = withContext(Dispatchers.IO) {
-                                calls.map { call: FunctionCallPart ->
-                                    val raw = toolRegistry.executeTool(call.name, call.args)
-                                    FunctionResponsePart(raw.name, raw.response, call.id)
+                            _engineState.value = VoiceEngineState.PROCESSING
+                            // Execute tools off the receive collector so incoming audio & barge-in never stall
+                            launch(Dispatchers.IO) {
+                                try {
+                                    val responses = calls.map { call: FunctionCallPart ->
+                                        val raw = toolRegistry.executeTool(call.name, call.args)
+                                        FunctionResponsePart(raw.name, raw.response, call.id)
+                                    }
+                                    toolResponseMutex.withLock {
+                                        if (liveSession === session) {
+                                            session.sendFunctionResponse(responses)
+                                        }
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Async tool call failed: ${e.message}")
+                                } finally {
+                                    if (_engineState.value == VoiceEngineState.PROCESSING) {
+                                        _engineState.value = VoiceEngineState.LISTENING
+                                    }
                                 }
                             }
-                            session.sendFunctionResponse(responses)
                         }
                     }
                 }
@@ -514,14 +616,16 @@ class GeminiLiveEngine(
     }
 
     suspend fun stopLiveSession() {
+        desiredLiveActive.set(false)
         waveformJob?.cancel()
         waveformJob = null
         liveOutputEnergy = 0f
         runCatching { visualizer?.release() }
         visualizer = null
-        runCatching { liveSession?.stopReceiving() }
-        runCatching { liveSession?.close() }
+        val oldSession = liveSession
         liveSession = null
+        runCatching { oldSession?.stopReceiving() }
+        runCatching { oldSession?.close() }
         audioRouting.exitLiveVoiceMode()
         fallbackTts.stop()
         _waveformBars.value = List(32) { 0.12f }
@@ -539,7 +643,7 @@ class GeminiLiveEngine(
     suspend fun sendTextTurn(
         rawMessage: String,
         userName: String,
-        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
         deepBassEnabled: Boolean = true,
         speakResponse: Boolean,
         scope: CoroutineScope,
@@ -636,23 +740,7 @@ class GeminiLiveEngine(
             onReplyReady?.invoke(finalReply)
 
             if (speakResponse) {
-                val hadLive = liveSession != null
-                if (hadLive) {
-                    audioRouting.exitLiveVoiceMode()
-                }
-                _engineState.value = VoiceEngineState.SPEAKING
-                startWaveformVisualizer(scope)
-                try {
-                    fallbackTts.speak(finalReply, maleVoicePreset, deepBassEnabled, scope)
-                    _voicePathStatus.value = fallbackTts.voicePathStatus.value
-                } finally {
-                    if (liveSession != null) {
-                        audioRouting.enterLiveVoiceMode()
-                        _engineState.value = VoiceEngineState.LISTENING
-                    } else {
-                        _engineState.value = VoiceEngineState.IDLE
-                    }
-                }
+                speakViaFallbackTtsWithGate(finalReply, maleVoicePreset, deepBassEnabled, scope)
             } else {
                 _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.IDLE
             }
@@ -668,13 +756,48 @@ class GeminiLiveEngine(
     }
 
     /**
+     * Speaks a response through FallbackTtsManager while gating live mic frames and restoring
+     * wideband live audio routing afterward if a Live session is running.
+     */
+    suspend fun speakViaFallbackTtsWithGate(
+        text: String,
+        maleVoicePreset: MaleVoicePreset,
+        deepBassEnabled: Boolean,
+        scope: CoroutineScope
+    ) {
+        val hadLive = liveSession != null
+        ttsGated.set(true)
+        if (hadLive) {
+            audioRouting.exitLiveVoiceMode()
+        }
+        _engineState.value = VoiceEngineState.SPEAKING
+        if (waveformJob == null || waveformJob?.isActive != true) {
+            startWaveformVisualizer(scope)
+        }
+        try {
+            fallbackTts.speak(text, maleVoicePreset, deepBassEnabled, scope)
+            _voicePathStatus.value = fallbackTts.voicePathStatus.value
+        } finally {
+            ttsGated.set(false)
+            if (liveSession != null && desiredLiveActive.get()) {
+                audioRouting.enterLiveVoiceMode()
+                _engineState.value = VoiceEngineState.LISTENING
+            } else if (desiredLiveActive.get()) {
+                _engineState.value = VoiceEngineState.FALLBACK_LIMITED
+            } else {
+                _engineState.value = VoiceEngineState.IDLE
+            }
+        }
+    }
+
+    /**
      * Multimodal camera / photo vision analysis using Gemini 3.8 Flash.
      */
     suspend fun analyzeVisualFrame(
         bitmap: Bitmap,
         question: String,
         userName: String,
-        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
         deepBassEnabled: Boolean = true,
         speakResult: Boolean,
         scope: CoroutineScope
@@ -695,21 +818,21 @@ class GeminiLiveEngine(
             }
             val text = response.text?.trim().orEmpty()
             if (text.isBlank()) {
-                _engineState.value = VoiceEngineState.IDLE
+                _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.IDLE
                 return Result.failure(IllegalStateException("Vision model returned empty output."))
             }
             if (speakResult) {
-                _engineState.value = VoiceEngineState.SPEAKING
-                fallbackTts.speak(text, maleVoicePreset, deepBassEnabled, scope)
-                _voicePathStatus.value = fallbackTts.voicePathStatus.value
+                speakViaFallbackTtsWithGate(text, maleVoicePreset, deepBassEnabled, scope)
+            } else {
+                _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.IDLE
             }
-            _engineState.value = VoiceEngineState.IDLE
             Result.success(text)
         } catch (e: CancellationException) {
+            _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.IDLE
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Visual analysis failed", e)
-            _engineState.value = VoiceEngineState.ERROR
+            _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.ERROR
             Result.failure(e)
         }
     }

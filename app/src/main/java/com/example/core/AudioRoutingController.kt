@@ -24,12 +24,13 @@ class AudioRoutingController(context: Context) {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+    private val lock = Any()
     private var savedMode: Int? = null
     private var savedSpeakerphoneOn: Boolean? = null
     private var liveFocusRequest: AudioFocusRequest? = null
     private var mediaFocusRequest: AudioFocusRequest? = null
 
-    fun enterLiveVoiceMode() {
+    fun enterLiveVoiceMode() = synchronized(lock) {
         runCatching {
             if (savedMode == null) {
                 savedMode = audioManager.mode
@@ -90,7 +91,7 @@ class AudioRoutingController(context: Context) {
         }
     }
 
-    fun exitLiveVoiceMode() {
+    fun exitLiveVoiceMode() = synchronized(lock) {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
@@ -119,7 +120,7 @@ class AudioRoutingController(context: Context) {
         }
     }
 
-    fun requestMediaSpeechFocus() {
+    fun requestMediaSpeechFocus() = synchronized(lock) {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 mediaFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
@@ -147,7 +148,7 @@ class AudioRoutingController(context: Context) {
         }
     }
 
-    fun abandonMediaSpeechFocus() {
+    fun abandonMediaSpeechFocus() = synchronized(lock) {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 mediaFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }

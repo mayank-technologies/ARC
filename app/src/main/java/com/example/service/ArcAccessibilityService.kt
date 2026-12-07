@@ -112,14 +112,19 @@ class ArcAccessibilityService : AccessibilityService() {
             val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             recognizer.process(InputImage.fromBitmap(bitmap, 0))
                 .addOnSuccessListener { result ->
-                    bitmap.recycle()
-                    recognizer.close()
-                    cont.resume(result.text.trim())
+                    runCatching { bitmap.recycle() }
+                    runCatching { recognizer.close() }
+                    if (cont.isActive) cont.resume(result.text.trim())
                 }
                 .addOnFailureListener {
-                    bitmap.recycle()
-                    recognizer.close()
-                    cont.resume("")
+                    runCatching { bitmap.recycle() }
+                    runCatching { recognizer.close() }
+                    if (cont.isActive) cont.resume("")
+                }
+                .addOnCanceledListener {
+                    runCatching { bitmap.recycle() }
+                    runCatching { recognizer.close() }
+                    if (cont.isActive) cont.resume("")
                 }
         }
     }
