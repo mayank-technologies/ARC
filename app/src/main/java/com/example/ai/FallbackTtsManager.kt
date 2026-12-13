@@ -102,8 +102,8 @@ class FallbackTtsManager(
 
     suspend fun speak(
         text: String,
-        malePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
-        deepBassEnabled: Boolean = true,
+        malePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        deepBassEnabled: Boolean = false,
         scope: CoroutineScope
     ) {
         val spokenText = ContextDetector.formatForNaturalSpeech(text)
@@ -142,9 +142,9 @@ class FallbackTtsManager(
                 generationConfig = config
             )
             val directedPrompt = if (deepBassEnabled) {
-                "Speak in an ultra-deep, heavy, authoritative movie JARVIS bass baritone chest voice with slow, steady resonance and zero high-pitched inflection: $text"
+                "Speak in a calm, well-articulated deep British JARVIS baritone voice with clean pronunciation: $text"
             } else {
-                "Speak in a calm, steady deep male voice: $text"
+                "Speak in a crisp, poised, refined British male voice like Tony Stark's JARVIS — natural mid-baritone pitch, brisk articulate diction, and crystal-clear pronunciation: $text"
             }
 
             val response = withTimeout(30_000L) {
@@ -394,12 +394,12 @@ class FallbackTtsManager(
                         true
                     }
                     prepare()
-                    if (deepBassEnabled) {
+                    if (deepBassEnabled && malePreset.deepBassPitchMultiplier < 0.99f) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                             runCatching {
                                 playbackParams = playbackParams
-                                    .setPitch(malePreset.deepBassPitchMultiplier.coerceIn(0.66f, 0.86f))
-                                    .setSpeed(0.93f)
+                                    .setPitch(malePreset.deepBassPitchMultiplier.coerceIn(0.88f, 1.00f))
+                                    .setSpeed(1.00f)
                             }
                         }
                         synchronized(stateLock) {
@@ -470,50 +470,52 @@ class FallbackTtsManager(
                 }
             }
 
-            // Route offline speech through synthesizeToFile -> DeepBassAudioDsp for real sub-bass & zero robotic artifacts
-            val synthSuccess = runCatching {
-                withTimeout(7_000L) {
-                    withContext(Dispatchers.Main) {
-                        tts.setPitch(if (deepBassEnabled) 0.84f else 0.92f)
-                        tts.setSpeechRate(0.93f)
-                        suspendCancellableCoroutine { cont ->
-                            val utteranceId = UUID.randomUUID().toString()
-                            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                override fun onStart(id: String?) {}
-                                override fun onDone(id: String?) {
-                                    if (cont.isActive) cont.resume(true)
+            if (deepBassEnabled && malePreset.deepBassPitchMultiplier < 0.99f) {
+                // Optional deeper chest resonance path via WAV + DSP
+                val synthSuccess = runCatching {
+                    withTimeout(7_000L) {
+                        withContext(Dispatchers.Main) {
+                            tts.setPitch(0.95f)
+                            tts.setSpeechRate(1.00f)
+                            suspendCancellableCoroutine { cont ->
+                                val utteranceId = UUID.randomUUID().toString()
+                                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                    override fun onStart(id: String?) {}
+                                    override fun onDone(id: String?) {
+                                        if (cont.isActive) cont.resume(true)
+                                    }
+                                    @Deprecated("Deprecated in Java")
+                                    override fun onError(id: String?) {
+                                        if (cont.isActive) cont.resume(false)
+                                    }
+                                })
+                                val res = tts.synthesizeToFile(text, null, tempWavFile, utteranceId)
+                                if (res != TextToSpeech.SUCCESS && cont.isActive) {
+                                    cont.resume(false)
                                 }
-                                @Deprecated("Deprecated in Java")
-                                override fun onError(id: String?) {
-                                    if (cont.isActive) cont.resume(false)
+                                cont.invokeOnCancellation {
+                                    runCatching { tts.stop() }
                                 }
-                            })
-                            val res = tts.synthesizeToFile(text, null, tempWavFile, utteranceId)
-                            if (res != TextToSpeech.SUCCESS && cont.isActive) {
-                                cont.resume(false)
-                            }
-                            cont.invokeOnCancellation {
-                                runCatching { tts.stop() }
                             }
                         }
                     }
-                }
-            }.getOrDefault(false)
+                }.getOrDefault(false)
 
-            val wavPcm = if (synthSuccess && tempWavFile.exists()) {
-                withContext(Dispatchers.IO) {
-                    runCatching { DeepBassAudioDsp.extractMonoPcm16FromWav(tempWavFile.readBytes()) }.getOrNull()
+                val wavPcm = if (synthSuccess && tempWavFile.exists()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { DeepBassAudioDsp.extractMonoPcm16FromWav(tempWavFile.readBytes()) }.getOrNull()
+                    }
+                } else {
+                    null
                 }
-            } else {
-                null
+
+                if (wavPcm != null) {
+                    val played = playPcmAudio(wavPcm.pcmBytes, wavPcm.sampleRate, malePreset, true)
+                    if (played) return
+                }
             }
 
-            if (wavPcm != null) {
-                val played = playPcmAudio(wavPcm.pcmBytes, wavPcm.sampleRate, malePreset, deepBassEnabled)
-                if (played) return
-            }
-
-            // Direct speak fallback if synthesizeToFile was unsupported
+            // Crisp natural JARVIS direct playback (zero heavy bass distortion)
             withContext(Dispatchers.Main) {
                 audioRouting.requestMediaSpeechFocus()
                 tts.setAudioAttributes(
@@ -523,11 +525,11 @@ class FallbackTtsManager(
                         .build()
                 )
                 if (maleVoiceFound) {
-                    tts.setPitch(if (deepBassEnabled) 0.50f else 0.78f)
+                    tts.setPitch(if (deepBassEnabled) 0.88f else 0.96f)
                 } else {
-                    tts.setPitch(if (deepBassEnabled) 0.45f else 0.70f)
+                    tts.setPitch(if (deepBassEnabled) 0.82f else 0.88f)
                 }
-                tts.setSpeechRate(if (deepBassEnabled) 0.86f else 0.92f)
+                tts.setSpeechRate(1.00f)
 
                 suspendCancellableCoroutine { cont ->
                     val utteranceId = UUID.randomUUID().toString()
@@ -665,7 +667,8 @@ class FallbackTtsManager(
                 .sortedWith(
                     compareByDescending<AndroidTtsVoice> { it.locale.language == defaultLang }
                         .thenByDescending { it.locale.language == "en" }
-                        .thenByDescending { it.locale.country == "IN" || it.locale.country == "GB" }
+                        .thenByDescending { it.locale.country == "GB" }
+                        .thenByDescending { it.locale.country == "IN" }
                         .thenByDescending { it.quality }
                         .thenBy { it.isNetworkConnectionRequired }
                 )

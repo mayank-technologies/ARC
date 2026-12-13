@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.ai.FallbackTtsManager
+import com.example.ai.FirebaseAiFailover
 import com.example.core.DeepBassAudioDsp
 import com.example.data.prefs.ArcPreferences
 import com.example.data.prefs.ArcSettingsState
@@ -36,76 +37,107 @@ class MaleVoiceFilterTest {
     }
 
     @Test
-    fun `deep baritone is default preset and all male presets use heavy baritone pitch scaling`() {
+    fun `tony stark jarvis is crisp natural 1_00x default with heavy bass boost off`() {
         val defaultState = ArcSettingsState()
-        assertEquals(MaleVoicePreset.DEEP_BARITONE, defaultState.maleVoicePreset)
-        assertTrue(defaultState.deepBassBoostEnabled)
+        assertEquals(MaleVoicePreset.BRITISH_JARVIS, defaultState.maleVoicePreset)
+        assertFalse(defaultState.deepBassBoostEnabled)
 
         assertEquals(3, MaleVoicePreset.entries.size)
-        assertEquals("Algenib", MaleVoicePreset.DEEP_BARITONE.geminiVoiceName)
         assertEquals("Charon", MaleVoicePreset.BRITISH_JARVIS.geminiVoiceName)
         assertEquals("Orus", MaleVoicePreset.WARM_COMPANION.geminiVoiceName)
-        assertTrue(MaleVoicePreset.DEEP_BARITONE.deepBassPitchMultiplier <= 0.72f)
-        assertTrue(MaleVoicePreset.BRITISH_JARVIS.deepBassPitchMultiplier <= 0.78f)
-        assertTrue(MaleVoicePreset.WARM_COMPANION.deepBassPitchMultiplier <= 0.82f)
-        assertTrue(
-            MaleVoicePreset.DEEP_BARITONE.deepBassPitchMultiplier <
-                MaleVoicePreset.BRITISH_JARVIS.deepBassPitchMultiplier
-        )
+        assertEquals("Algenib", MaleVoicePreset.DEEP_BARITONE.geminiVoiceName)
+        assertEquals(1.00f, MaleVoicePreset.BRITISH_JARVIS.deepBassPitchMultiplier, 0.001f)
+        assertTrue(MaleVoicePreset.WARM_COMPANION.deepBassPitchMultiplier in 0.94f..0.98f)
+        assertTrue(MaleVoicePreset.DEEP_BARITONE.deepBassPitchMultiplier in 0.88f..0.92f)
     }
 
     @Test
-    fun `voice profile v2 migration promotes legacy british jarvis default to deep baritone`() {
+    fun `voice profile v4 migration switches legacy heavy v1-v3 defaults to crisp tony stark jarvis`() {
         assertEquals(
-            MaleVoicePreset.DEEP_BARITONE,
-            ArcPreferences.resolveEffectiveVoicePreset("BRITISH_JARVIS", storedVersion = 1)
-        )
-        assertEquals(
-            MaleVoicePreset.DEEP_BARITONE,
-            ArcPreferences.resolveEffectiveVoicePreset(null, storedVersion = 1)
+            MaleVoicePreset.BRITISH_JARVIS,
+            ArcPreferences.resolveEffectiveVoicePreset("DEEP_BARITONE", storedVersion = 3)
         )
         assertEquals(
             MaleVoicePreset.BRITISH_JARVIS,
-            ArcPreferences.resolveEffectiveVoicePreset("BRITISH_JARVIS", storedVersion = 2)
+            ArcPreferences.resolveEffectiveVoicePreset(null, storedVersion = 1)
+        )
+        assertFalse(ArcPreferences.resolveEffectiveDeepBassEnabled(storedDeepBass = true, storedVersion = 3))
+        assertFalse(ArcPreferences.resolveEffectiveDeepBassEnabled(storedDeepBass = true, storedVersion = 2))
+
+        // Explicit v4 selections remain respected
+        assertEquals(
+            MaleVoicePreset.DEEP_BARITONE,
+            ArcPreferences.resolveEffectiveVoicePreset("DEEP_BARITONE", storedVersion = 4)
         )
         assertEquals(
             MaleVoicePreset.WARM_COMPANION,
-            ArcPreferences.resolveEffectiveVoicePreset("WARM_COMPANION", storedVersion = 2)
+            ArcPreferences.resolveEffectiveVoicePreset("WARM_COMPANION", storedVersion = 4)
         )
+        assertTrue(ArcPreferences.resolveEffectiveDeepBassEnabled(storedDeepBass = true, storedVersion = 4))
+        assertFalse(ArcPreferences.resolveEffectiveDeepBassEnabled(storedDeepBass = null, storedVersion = 4))
     }
 
     @Test
-    fun `deep bass dsp lowers playback sample rate boosts chest frequencies and avoids clipping`() {
-        val rateOff = DeepBassAudioDsp.effectiveSampleRate(24000, 0.69f, deepBassEnabled = false)
-        val rateBaritone = DeepBassAudioDsp.effectiveSampleRate(
+    fun `jarvis natural dsp preserves native 24000hz rate and crisp consonant clarity`() {
+        val rateOff = DeepBassAudioDsp.effectiveSampleRate(
             24000,
             MaleVoicePreset.DEEP_BARITONE.deepBassPitchMultiplier,
-            deepBassEnabled = true
+            deepBassEnabled = false
         )
         val rateJarvis = DeepBassAudioDsp.effectiveSampleRate(
             24000,
             MaleVoicePreset.BRITISH_JARVIS.deepBassPitchMultiplier,
             deepBassEnabled = true
         )
+        val rateBaritone = DeepBassAudioDsp.effectiveSampleRate(
+            24000,
+            MaleVoicePreset.DEEP_BARITONE.deepBassPitchMultiplier,
+            deepBassEnabled = true
+        )
 
         assertEquals(24000, rateOff)
-        assertTrue(rateBaritone in 15500..17500)
-        assertTrue(rateJarvis in 17000..19000)
-        assertTrue(rateBaritone < rateJarvis)
+        assertEquals(24000, rateJarvis)
+        assertTrue(rateBaritone in 21000..22000)
 
-        // Generate 150 Hz chest tone vs 4200 Hz high tone and confirm DSP weights chest energy higher
-        val bassTone = generateSinePcm16(freqHz = 150.0, sampleRate = rateBaritone, samples = 800, amplitude = 8000)
-        val highTone = generateSinePcm16(freqHz = 4200.0, sampleRate = rateBaritone, samples = 800, amplitude = 8000)
+        // Ensure speech presence (2.6 kHz) remains crystal clear even when optional baritone warmth runs
+        val chestTone = generateSinePcm16(freqHz = 170.0, sampleRate = rateBaritone, samples = 800, amplitude = 8000)
+        val clarityTone = generateSinePcm16(freqHz = 2600.0, sampleRate = rateBaritone, samples = 800, amplitude = 8000)
 
-        val bassOut = DeepBassAudioDsp.applyBaritoneWarmth(bassTone, DeepBassAudioDsp.FilterState(), rateBaritone)
-        val highOut = DeepBassAudioDsp.applyBaritoneWarmth(highTone, DeepBassAudioDsp.FilterState(), rateBaritone)
+        val chestOut = DeepBassAudioDsp.applyBaritoneWarmth(chestTone, DeepBassAudioDsp.FilterState(), rateBaritone)
+        val clarityOut = DeepBassAudioDsp.applyBaritoneWarmth(clarityTone, DeepBassAudioDsp.FilterState(), rateBaritone)
 
-        assertEquals(bassTone.size, bassOut.size)
-        assertEquals(highTone.size, highOut.size)
+        assertEquals(chestTone.size, chestOut.size)
+        assertEquals(clarityTone.size, clarityOut.size)
+        assertTrue(DeepBassAudioDsp.computeNormalizedEnergy(chestOut) >= 0.70f)
         assertTrue(
-            DeepBassAudioDsp.computeNormalizedEnergy(bassOut) >
-                DeepBassAudioDsp.computeNormalizedEnergy(highOut)
+            "Consonant presence band (2.6 kHz) must stay crisp and intelligible",
+            DeepBassAudioDsp.computeNormalizedEnergy(clarityOut) >= 0.70f
         )
+    }
+
+    @Test
+    fun `firebase failover treats 429 and 503 as transient while surfacing app check 403 immediately`() {
+        assertEquals("gemini-4-hydrogen", FirebaseAiFailover.PRIMARY_MODEL)
+        assertEquals("gemini-3.5-flash-lite", FirebaseAiFailover.FALLBACK_MODEL)
+
+        assertTrue(FirebaseAiFailover.isTransientServerMessage("HTTP 503 Service Unavailable"))
+        assertTrue(FirebaseAiFailover.isTransientServerMessage("429 Resource exhausted"))
+        assertTrue(FirebaseAiFailover.isTransientServerMessage("504 Deadline exceeded"))
+
+        assertFalse(FirebaseAiFailover.isTransientServerMessage("HTTP 403 App Check token is invalid"))
+        assertFalse(FirebaseAiFailover.isTransientServerMessage("HTTP 400 Invalid argument"))
+        assertFalse(FirebaseAiFailover.isTransientAiFailure(IllegalStateException("HTTP 403 App Check")))
+
+        val friendlyAppCheck = FirebaseAiFailover.formatFriendlyError(
+            IllegalStateException("HTTP 403 App Check token rejected")
+        )
+        assertTrue(friendlyAppCheck.contains("App Check", ignoreCase = true))
+        assertTrue(friendlyAppCheck.contains("Firebase Diagnostics", ignoreCase = true))
+
+        val friendlyNotInit = FirebaseAiFailover.formatFriendlyError(
+            IllegalStateException("Default FirebaseApp is not initialized in this process")
+        )
+        assertTrue(friendlyNotInit.contains("not initialized", ignoreCase = true))
     }
 
     @Test

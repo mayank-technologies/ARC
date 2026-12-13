@@ -24,26 +24,26 @@ enum class MaleVoicePreset(
     val label: String,
     val subtitle: String
 ) {
-    DEEP_BARITONE(
-        geminiVoiceName = "Algenib",
-        elevenLabsVoiceId = "pNInz6obpgDQGcFmaJgB", // Adam
-        deepBassPitchMultiplier = 0.69f,
-        label = "Deep Baritone",
-        subtitle = "Ultra-heavy movie JARVIS chest bass (Algenib / Adam)"
-    ),
     BRITISH_JARVIS(
         geminiVoiceName = "Charon",
         elevenLabsVoiceId = "onwK4e9ZLuTAKqWW03F9", // Daniel
-        deepBassPitchMultiplier = 0.74f,
-        label = "British JARVIS",
-        subtitle = "Deep, articulate butler baritone poise (Charon / Daniel)"
+        deepBassPitchMultiplier = 1.00f,
+        label = "Tony Stark JARVIS",
+        subtitle = "Crisp, natural British butler voice at full clarity (Charon / Daniel)"
     ),
     WARM_COMPANION(
         geminiVoiceName = "Orus",
         elevenLabsVoiceId = "nPczCjzI2devNBz1zQrb", // Brian
-        deepBassPitchMultiplier = 0.78f,
+        deepBassPitchMultiplier = 0.96f,
         label = "Warm Companion",
-        subtitle = "Rich, grounded & warm male baritone (Orus / Brian)"
+        subtitle = "Natural, relaxed & clear male tone (Orus / Brian)"
+    ),
+    DEEP_BARITONE(
+        geminiVoiceName = "Algenib",
+        elevenLabsVoiceId = "pNInz6obpgDQGcFmaJgB", // Adam
+        deepBassPitchMultiplier = 0.90f,
+        label = "Deep Baritone",
+        subtitle = "Optional deeper chest baritone tone (Algenib / Adam)"
     )
 }
 
@@ -66,7 +66,7 @@ data class PersonalInfo(
 /**
  * Persisted ARC user & assistant settings.
  * - Male-only JARVIS voice presets (female voice permanently removed).
- * - Defaults to DEEP_BARITONE (0.69x) with Deep Bass Resonance enabled for cinematic movie JARVIS depth.
+ * - Defaults to BRITISH_JARVIS (Tony Stark JARVIS at natural 1.00x) with extra bass boost OFF by default for maximum clarity.
  * - Removed wakeWordEnabled completely (manual mic-toggle controls listening instead).
  * - isMicMuted defaults to true on fresh install so ARC never records until user taps Mic ON;
  *   once toggled, the state persists across app restarts until changed or Good Night ARC runs.
@@ -75,8 +75,8 @@ data class ArcSettingsState(
     val userName: String = "",
     val onboardingCompleted: Boolean = false,
     val permissionsReviewed: Boolean = false,
-    val maleVoicePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
-    val deepBassBoostEnabled: Boolean = true,
+    val maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+    val deepBassBoostEnabled: Boolean = false,
     val isMicMuted: Boolean = true,
     val isOnline: Boolean = true,
     val antiTheftArmed: Boolean = false,
@@ -127,11 +127,10 @@ class ArcPreferences(private val context: Context) {
             storedPresetName = prefs[Keys.MALE_VOICE_PRESET],
             storedVersion = storedVersion
         )
-        val deepBassEnabled = if (storedVersion < CURRENT_VOICE_PROFILE_VERSION) {
-            true
-        } else {
-            prefs[Keys.DEEP_BASS_BOOST_ENABLED] ?: true
-        }
+        val deepBassEnabled = resolveEffectiveDeepBassEnabled(
+            storedDeepBass = prefs[Keys.DEEP_BASS_BOOST_ENABLED],
+            storedVersion = storedVersion
+        )
         ArcSettingsState(
             userName = prefs[Keys.USER_NAME] ?: "",
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
@@ -160,13 +159,13 @@ class ArcPreferences(private val context: Context) {
         )
     }
 
-    suspend fun ensureDeepBaritoneDefaultMigrated() {
+    suspend fun ensureVoiceProfileMigrated() {
         context.arcDataStore.edit { prefs ->
             val currentVersion = prefs[Keys.VOICE_PROFILE_VERSION] ?: 1
             if (currentVersion < CURRENT_VOICE_PROFILE_VERSION) {
                 prefs[Keys.VOICE_GENDER] = "MALE"
-                prefs[Keys.MALE_VOICE_PRESET] = MaleVoicePreset.DEEP_BARITONE.name
-                prefs[Keys.DEEP_BASS_BOOST_ENABLED] = true
+                prefs[Keys.MALE_VOICE_PRESET] = MaleVoicePreset.BRITISH_JARVIS.name
+                prefs[Keys.DEEP_BASS_BOOST_ENABLED] = false
                 prefs[Keys.VOICE_PROFILE_VERSION] = CURRENT_VOICE_PROFILE_VERSION
             }
         }
@@ -245,20 +244,30 @@ class ArcPreferences(private val context: Context) {
     }
 
     companion object {
-        const val CURRENT_VOICE_PROFILE_VERSION = 2
+        const val CURRENT_VOICE_PROFILE_VERSION = 4
 
         internal fun resolveEffectiveVoicePreset(
             storedPresetName: String?,
             storedVersion: Int
         ): MaleVoicePreset {
             if (storedVersion < CURRENT_VOICE_PROFILE_VERSION) {
-                return MaleVoicePreset.DEEP_BARITONE
+                return MaleVoicePreset.BRITISH_JARVIS
             }
             if (storedPresetName.isNullOrBlank()) {
-                return MaleVoicePreset.DEEP_BARITONE
+                return MaleVoicePreset.BRITISH_JARVIS
             }
             return runCatching { MaleVoicePreset.valueOf(storedPresetName) }
-                .getOrDefault(MaleVoicePreset.DEEP_BARITONE)
+                .getOrDefault(MaleVoicePreset.BRITISH_JARVIS)
+        }
+
+        internal fun resolveEffectiveDeepBassEnabled(
+            storedDeepBass: Boolean?,
+            storedVersion: Int
+        ): Boolean {
+            if (storedVersion < CURRENT_VOICE_PROFILE_VERSION) {
+                return false
+            }
+            return storedDeepBass ?: false
         }
     }
 }

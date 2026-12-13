@@ -15,6 +15,16 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+data class FirebaseDiagnosticsSnapshot(
+    val firebaseInitialized: Boolean,
+    val projectId: String,
+    val packageName: String,
+    val isDebugBuild: Boolean,
+    val hasRecaptchaKey: Boolean,
+    val appCheckProviderLabel: String,
+    val localDebugSecret: String?
+)
+
 /**
  * Configures Firebase App Check before any UI or Firebase AI Logic call.
  * Debug builds persist the launch-intent debug token synchronously with commit()
@@ -70,4 +80,44 @@ fun configureAppCheck(context: Context, intent: Intent?) {
     } catch (e: Exception) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
+}
+
+/**
+ * Inspects live Firebase AI Logic & App Check health on device (for Settings diagnostics).
+ */
+fun inspectFirebaseDiagnostics(context: Context): FirebaseDiagnosticsSnapshot {
+    val apps = runCatching { FirebaseApp.getApps(context) }.getOrDefault(emptyList())
+    val app = apps.firstOrNull()
+    val projectId = app?.options?.projectId.orEmpty().ifBlank { "Not configured" }
+    val recaptchaId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
+    val hasRecaptcha = recaptchaId != 0 && runCatching { context.getString(recaptchaId).isNotBlank() }.getOrDefault(false)
+
+    val localSecret = if (BuildConfig.DEBUG && app != null) {
+        runCatching {
+            val prefs = context.getSharedPreferences(
+                "$DEBUG_STORE_PREFIX${app.persistenceKey}",
+                Context.MODE_PRIVATE
+            )
+            prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    } else {
+        null
+    }
+
+    val providerLabel = when {
+        app == null -> "Firebase Not Initialized"
+        BuildConfig.DEBUG -> if (localSecret != null) "Debug App Check (Token Stored)" else "Debug App Check (Pending Token)"
+        hasRecaptcha -> "reCAPTCHA Enterprise (Release)"
+        else -> "Release App Check Missing Site Key"
+    }
+
+    return FirebaseDiagnosticsSnapshot(
+        firebaseInitialized = app != null,
+        projectId = projectId,
+        packageName = context.packageName,
+        isDebugBuild = BuildConfig.DEBUG,
+        hasRecaptchaKey = hasRecaptcha,
+        appCheckProviderLabel = providerLabel,
+        localDebugSecret = localSecret
+    )
 }

@@ -31,8 +31,18 @@ class ClaudeReasoningClient {
         .readTimeout(35, TimeUnit.SECONDS)
         .build()
 
-    private val geminiFallbackModel by lazy {
-        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-3.8-flash")
+    private val primaryGeminiModel by lazy {
+        FirebaseAiFailover.createModel(
+            modelName = FirebaseAiFailover.PRIMARY_MODEL,
+            thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.LOW
+        )
+    }
+
+    private val fallbackGeminiModel by lazy {
+        FirebaseAiFailover.createModel(
+            modelName = FirebaseAiFailover.FALLBACK_MODEL,
+            thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.MINIMAL
+        )
     }
 
     suspend fun reason(
@@ -49,8 +59,8 @@ class ClaudeReasoningClient {
         }
 
         try {
-            val resp = withTimeout(45_000L) {
-                geminiFallbackModel.generateContent("$systemInstruction\n\nUser request:\n$prompt")
+            val resp = FirebaseAiFailover.runWithFallback(primaryGeminiModel, fallbackGeminiModel) { model ->
+                model.generateContent("$systemInstruction\n\nUser request:\n$prompt")
             }
             val text = resp.text?.trim()
             if (!text.isNullOrBlank()) {

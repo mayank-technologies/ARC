@@ -20,6 +20,7 @@ import com.example.MainActivity
 import com.example.ai.ArcToolRegistry
 import com.example.ai.ClaudeReasoningClient
 import com.example.ai.FallbackTtsManager
+import com.example.ai.FirebaseAiFailover
 import com.example.ai.GeminiLiveEngine
 import com.example.ai.ModelTier
 import com.example.ai.VoiceEngineState
@@ -298,7 +299,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
         observeFloatingOrbSync()
         observeProactiveAlerts()
         viewModelScope.launch(Dispatchers.IO) {
-            prefs.ensureDeepBaritoneDefaultMigrated()
+            prefs.ensureVoiceProfileMigrated()
             repository.ensureDefaultProtocols()
         }
     }
@@ -578,7 +579,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     onFailure = { err ->
                         _isChatThinking.value = false
-                        val errText = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Connection error"
+                        val errText = FirebaseAiFailover.formatFriendlyError(err)
                         _chatError.value = errText
                         val fallbackMsg = "Sorry, I couldn't respond right now ($errText)."
                         repository.addMessage("ARC", fallbackMsg, "EMPATHETIC")
@@ -710,8 +711,12 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             prefs.setDeepBassBoostEnabled(enabled)
             liveEngine.updateLiveBassConfig(settings.value.maleVoicePreset, enabled)
-            _statusToast.value = if (enabled) "Deep Bass Resonance ON" else "Deep Bass Resonance OFF"
+            _statusToast.value = if (enabled) "Optional Warm Bass Boost ON" else "Crisp JARVIS Voice Active (Bass Boost OFF)"
         }
+    }
+
+    fun postStatusMessage(message: String) {
+        _statusToast.value = message
     }
 
     fun testMaleVoiceSample() {
@@ -719,7 +724,7 @@ class ArcViewModel(application: Application) : AndroidViewModel(application) {
             val st = settings.value
             val name = st.userName.ifBlank { "Sir" }
             liveEngine.speakViaFallbackTtsWithGate(
-                "Systems check ready, $name. Main आर्क hoon, aapka deep male JARVIS assistant.",
+                "Systems online and ready, $name. Main आर्क hoon, your JARVIS assistant.",
                 st.maleVoicePreset,
                 st.deepBassBoostEnabled,
                 this

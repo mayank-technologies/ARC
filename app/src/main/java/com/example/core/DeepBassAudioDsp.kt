@@ -9,17 +9,11 @@ import kotlin.math.roundToInt
 private const val TAG = "DeepBassAudioDsp"
 
 /**
- * Shared ultra-heavy baritone DSP & hardware audio effects chain used across:
- * 1) Gemini Live bidirectional voice playback
- * 2) Gemini 3.1 Flash TTS Male & ElevenLabs HD chat/briefing playback
- * 3) Offline Android Device Male TTS WAV playback
+ * Optional warm-baritone DSP & hardware audio effects chain used when the user explicitly
+ * enables "Deep Bass Resonance" or selects a deeper preset.
  *
- * Designed specifically for mobile phone micro-speakers as well as headphones:
- * - Sample-rate pitch lowering (0.69x default on Deep Baritone) for natural, artifact-free deep fundamentals.
- * - Dual-band chest-bass warmth (~165 Hz sub-chest + ~340 Hz speaker-audible chest resonance)
- *   plus subtle warm harmonic saturation so mobile speakers project unmistakable "bhari" weight.
- * - Gentle bright-edge de-harshing (>2.8 kHz) and soft peak limiting to prevent tinny treble or clipping.
- * - Hardware BassBoost (1000 max strength) + sculpted baritone Equalizer curve.
+ * When deepBassEnabled is false (default Tony Stark JARVIS clarity mode) or pitchMultiplier >= 0.99f,
+ * audio plays at its native 1.00x sample rate with zero pitch slowdown and full consonant crispness.
  */
 object DeepBassAudioDsp {
 
@@ -61,19 +55,19 @@ object DeepBassAudioDsp {
         pitchMultiplier: Float,
         deepBassEnabled: Boolean
     ): Int {
-        if (!deepBassEnabled) return baseSampleRate
-        val safeMult = pitchMultiplier.coerceIn(0.65f, 0.98f)
-        return (baseSampleRate * safeMult).roundToInt().coerceIn(13000, baseSampleRate)
+        if (!deepBassEnabled || pitchMultiplier >= 0.99f) return baseSampleRate
+        val safeMult = pitchMultiplier.coerceIn(0.86f, 1.00f)
+        return (baseSampleRate * safeMult).roundToInt().coerceIn(18000, baseSampleRate)
     }
 
     /**
-     * Applies dual-band chest resonance (~165 Hz sub-chest + ~340 Hz mobile-speaker chest body),
-     * warm harmonic enrichment, upper-treble smoothing, and soft headroom limiting to 16-bit LE mono PCM.
+     * Shapes 16-bit LE mono PCM with light ~185 Hz warmth + crisp ~2.0 kHz vocal presence
+     * when optional Deep Bass Resonance is turned on, keeping words sharp and unmuffled.
      */
     fun applyBaritoneWarmth(
         pcmBytes: ByteArray,
         state: FilterState,
-        sampleRate: Int = 16560
+        sampleRate: Int = 24000
     ): ByteArray {
         if (pcmBytes.size < 2) return pcmBytes
         val evenLimit = pcmBytes.size - (pcmBytes.size % 2)
@@ -81,35 +75,27 @@ object DeepBassAudioDsp {
         val out = ByteArray(pcmBytes.size)
         val safeFs = sampleRate.coerceAtLeast(8000).toFloat()
 
-        // ~165 Hz sub-chest shelf
-        val omegaChest = (2.0 * Math.PI * 165.0).toFloat()
-        val alphaChest = (omegaChest / (omegaChest + safeFs)).coerceIn(0.03f, 0.25f)
+        // ~185 Hz light chest shelf
+        val omegaChest = (2.0 * Math.PI * 185.0).toFloat()
+        val alphaChest = (omegaChest / (omegaChest + safeFs)).coerceIn(0.03f, 0.22f)
 
-        // ~340 Hz warm chest body (critical for audible weight on small phone micro-speakers)
-        val omegaBody = (2.0 * Math.PI * 340.0).toFloat()
-        val alphaBody = (omegaBody / (omegaBody + safeFs)).coerceIn(0.05f, 0.38f)
+        // ~2.0 kHz clarity presence reference
+        val omegaPresence = (2.0 * Math.PI * 2000.0).toFloat()
+        val alphaPresence = (omegaPresence / (omegaPresence + safeFs)).coerceIn(0.18f, 0.65f)
 
         var chestLp = state.chestLowPass
-        var bodyLp = state.bodyLowPass
+        var presenceLp = state.bodyLowPass
         var prev = state.smoothPrev
         var i = 0
         while (i < evenLimit) {
             val raw = ((pcmBytes[i + 1].toInt() shl 8) or (pcmBytes[i].toInt() and 0xFF)).toShort().toFloat()
 
             chestLp += alphaChest * (raw - chestLp)
-            bodyLp += alphaBody * (raw - bodyLp)
+            presenceLp += alphaPresence * (raw - presenceLp)
+            prev = raw
 
-            // Soften upper-treble harshness/tinny fizz while preserving clear consonants
-            val smoothed = 0.68f * raw + 0.32f * prev
-            prev = smoothed
-
-            // Subtle warm saturation on sub-chest band creates rich 2nd/3rd harmonics audible on phone speakers
-            val chestDriven = chestLp * (1.28f / (1.0f + 0.28f * (abs(chestLp) / 18000f)))
-            val bodyWeight = bodyLp - chestLp * 0.35f
-
-            val rawMix = (smoothed * 0.72f) + (chestDriven * 0.66f) + (bodyWeight * 0.44f)
-
-            // Soft-knee limiter near full-scale so heavy bass stays clean without digital crackle
+            val presenceEdge = raw - presenceLp
+            val rawMix = (raw * 0.94f) + (chestLp * 0.16f) + (presenceEdge * 0.14f)
             val limited = softLimitSample(rawMix)
             val clamped = limited.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             out[i] = (clamped and 0xFF).toByte()
@@ -117,17 +103,17 @@ object DeepBassAudioDsp {
             i += 2
         }
         state.chestLowPass = chestLp
-        state.bodyLowPass = bodyLp
+        state.bodyLowPass = presenceLp
         state.smoothPrev = prev
         return out
     }
 
     private fun softLimitSample(sample: Float): Float {
-        val threshold = 27500f
+        val threshold = 28500f
         val magnitude = abs(sample)
         if (magnitude <= threshold) return sample
         val excess = magnitude - threshold
-        val maxExcess = 5200f
+        val maxExcess = 4200f
         val compressed = threshold + (maxExcess * (excess / (excess + maxExcess)))
         return if (sample >= 0f) compressed else -compressed
     }
@@ -148,7 +134,7 @@ object DeepBassAudioDsp {
 
     /**
      * Parses a standard RIFF WAV byte array (produced by offline TextToSpeech.synthesizeToFile)
-     * into 16-bit mono PCM bytes + sample rate so offline fallback uses full DeepBassAudioDsp.
+     * into 16-bit mono PCM bytes + sample rate.
      */
     fun extractMonoPcm16FromWav(wavBytes: ByteArray): WavPcm? {
         if (wavBytes.size < 44) return null
@@ -237,7 +223,7 @@ object DeepBassAudioDsp {
         val bass = runCatching {
             BassBoost(0, audioSessionId).apply {
                 if (strengthSupported) {
-                    setStrength(1000.toShort())
+                    setStrength(320.toShort())
                 }
                 enabled = true
             }
@@ -255,12 +241,10 @@ object DeepBassAudioDsp {
                     for (b in 0 until bands) {
                         val centerHz = getCenterFreq(b.toShort()) / 1000 // mHz -> Hz
                         val targetLevel = when {
-                            centerHz <= 130 -> (maxLvl * 0.96f).roundToInt()
-                            centerHz <= 320 -> (maxLvl * 0.84f).roundToInt()
-                            centerHz <= 600 -> (maxLvl * 0.38f).roundToInt()
-                            centerHz <= 1600 -> (minLvl * 0.15f).roundToInt()
-                            centerHz <= 3500 -> (minLvl * 0.30f).roundToInt()
-                            else -> (minLvl * 0.48f).roundToInt()
+                            centerHz <= 250 -> (maxLvl * 0.25f).roundToInt()
+                            centerHz <= 1000 -> 0
+                            centerHz <= 3600 -> (maxLvl * 0.22f).roundToInt()
+                            else -> 0
                         }.coerceIn(minLvl, maxLvl)
                         setBandLevel(b.toShort(), targetLevel.toShort())
                     }

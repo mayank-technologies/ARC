@@ -76,17 +76,17 @@ enum class ModelTier(val modelName: String, val label: String) {
     TIER_0_LIVE_3_1("gemini-3.1-flash-live-preview", "Tier 0: Gemini 3.1 Live HD"),
     TIER_1_NATIVE_AFFECTIVE("gemini-2.5-flash-native-audio-preview-12-2025", "Tier 1: Native Audio 2.5"),
     TIER_2_NATIVE_STANDARD("gemini-2.5-flash-native-audio-preview-09-2025", "Tier 2: Native Audio Fallback"),
-    TIER_3_TEXT_TTS("gemini-3.8-flash", "Tier 3: ElevenLabs / Fallback TTS")
+    TIER_3_TEXT_TTS("gemini-4-hydrogen", "Tier 3: ElevenLabs / Fallback TTS")
 }
 
 /**
  * Core Gemini Live bidirectional voice engine with:
  * - 4-tier model fallback (Gemini 3.1 Live -> 2.5 Native Audio -> Gemini 3.1 Flash TTS Male)
- * - Male-only JARVIS presets (Orus / Charon / Algenib) with female voice permanently removed
- * - Wideband speaker/headset audio routing so Live audio avoids telephony DSP compression
+ * - Male-only JARVIS presets (Charon / Orus / Algenib) defaulting to crisp 1.0x Tony Stark JARVIS
+ * - Wideband speaker/headset audio routing (USAGE_MEDIA) so phone speakers sound crystal clear
  * - Context-aware conversational pacing (GREETING / FACTUAL / CASUAL / EMPATHETIC)
  * - Real-time waveform bar levels (32 bars) that never flicker/collapse during silence gaps
- * - Multimodal camera/image analysis via Gemini 3.8 Flash
+ * - Multimodal camera/image analysis via gemini-4-hydrogen with gemini-3.5-flash-lite failover
  */
 @OptIn(PublicPreviewAPI::class)
 class GeminiLiveEngine(
@@ -127,16 +127,26 @@ class GeminiLiveEngine(
     private val toolResponseMutex = Mutex()
 
     @Volatile
-    private var liveDeepBassEnabled: Boolean = true
+    private var liveDeepBassEnabled: Boolean = false
 
     @Volatile
-    private var liveMalePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE
+    private var liveMalePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS
 
     @Volatile
     private var liveOutputEnergy: Float = 0f
 
-    private val visionAndChatModel by lazy {
-        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-3.8-flash")
+    private val primaryVisionModel by lazy {
+        FirebaseAiFailover.createModel(
+            modelName = FirebaseAiFailover.PRIMARY_MODEL,
+            thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.LOW
+        )
+    }
+
+    private val fallbackVisionModel by lazy {
+        FirebaseAiFailover.createModel(
+            modelName = FirebaseAiFailover.FALLBACK_MODEL,
+            thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.MINIMAL
+        )
     }
 
     fun updateLiveBassConfig(preset: MaleVoicePreset, deepBassEnabled: Boolean) {
@@ -151,8 +161,8 @@ class GeminiLiveEngine(
     @SuppressLint("MissingPermission")
     suspend fun startLiveSession(
         userName: String,
-        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
-        deepBassEnabled: Boolean = true,
+        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        deepBassEnabled: Boolean = false,
         scope: CoroutineScope,
         onTranscriptUpdate: (role: String, text: String) -> Unit
     ) {
@@ -643,8 +653,8 @@ class GeminiLiveEngine(
     suspend fun sendTextTurn(
         rawMessage: String,
         userName: String,
-        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
-        deepBassEnabled: Boolean = true,
+        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        deepBassEnabled: Boolean = false,
         speakResponse: Boolean,
         scope: CoroutineScope,
         onReplyReady: (suspend (String) -> Unit)? = null
@@ -686,14 +696,24 @@ class GeminiLiveEngine(
         onReplyReady: (suspend (String) -> Unit)? = null
     ): Result<String> {
         return try {
+            val systemContent = content { text(systemPrompt) }
+            val tools = toolRegistry.buildTools()
+            val primaryChatModel = FirebaseAiFailover.createModel(
+                modelName = FirebaseAiFailover.PRIMARY_MODEL,
+                thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.LOW,
+                systemInstruction = systemContent,
+                tools = tools
+            )
+            val fallbackChatModel = FirebaseAiFailover.createModel(
+                modelName = FirebaseAiFailover.FALLBACK_MODEL,
+                thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.MINIMAL,
+                systemInstruction = systemContent,
+                tools = tools
+            )
+
             val primaryResult = runCatching {
                 withContext(Dispatchers.IO) {
-                    withTimeout(25_000L) {
-                        val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                            modelName = "gemini-3.8-flash",
-                            systemInstruction = content { text(systemPrompt) },
-                            tools = toolRegistry.buildTools()
-                        )
+                    FirebaseAiFailover.runWithFallback(primaryChatModel, fallbackChatModel) { model ->
                         val chat = model.startChat()
                         var reply = chat.sendMessage(wrappedPrompt)
                         var hops = 0
@@ -715,24 +735,30 @@ class GeminiLiveEngine(
 
             primaryResult.exceptionOrNull()?.let { err ->
                 if (err is CancellationException) throw err
-                Log.w(TAG, "Primary gemini-3.8-flash turn failed (${err.message}); trying secondary brain.")
+                Log.w(TAG, "Gemini chat turn failed (${err.message}); checking secondary reasoning.")
             }
 
             val primaryText = primaryResult.getOrNull().orEmpty()
             val finalReply = if (primaryText.isNotBlank()) {
                 primaryText
             } else {
+                val primaryErr = primaryResult.exceptionOrNull()
+                if (primaryErr != null && !FirebaseAiFailover.isTransientAiFailure(primaryErr) &&
+                    com.example.BuildConfig.ANTHROPIC_API_KEY.let { it.isBlank() || it.startsWith("MY_") }
+                ) {
+                    _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.ERROR
+                    return Result.failure(IllegalStateException(FirebaseAiFailover.formatFriendlyError(primaryErr), primaryErr))
+                }
                 val fallbackRes = claudeClient.reason(rawUserMessage, systemPrompt)
                 fallbackRes.exceptionOrNull()?.let { err ->
                     if (err is CancellationException) throw err
                 }
                 fallbackRes.getOrNull()?.first?.takeIf { it.isNotBlank() }
                     ?: return run {
-                        val cause = primaryResult.exceptionOrNull()
-                            ?: fallbackRes.exceptionOrNull()
+                        val cause = primaryErr ?: fallbackRes.exceptionOrNull()
                             ?: IllegalStateException("Unable to reach AI right now. Please check your connection.")
                         _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.ERROR
-                        Result.failure(cause)
+                        Result.failure(IllegalStateException(FirebaseAiFailover.formatFriendlyError(cause), cause))
                     }
             }
 
@@ -797,24 +823,25 @@ class GeminiLiveEngine(
         bitmap: Bitmap,
         question: String,
         userName: String,
-        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.DEEP_BARITONE,
-        deepBassEnabled: Boolean = true,
+        maleVoicePreset: MaleVoicePreset = MaleVoicePreset.BRITISH_JARVIS,
+        deepBassEnabled: Boolean = false,
         speakResult: Boolean,
         scope: CoroutineScope
     ): Result<String> {
         return try {
             _engineState.value = VoiceEngineState.PROCESSING
-            val response = withTimeout(60_000L) {
-                visionAndChatModel.generateContent(
-                    content {
-                        image(bitmap)
-                        text(
-                            "You are ARC (pronounced as the Hindi word 'आर्क' / 'aark' — never spell out A-R-C letter-by-letter, " +
-                                "and in English speak it smoothly as 'aark'/'Arc' without spelling letters) assisting $userName. " +
-                                "Analyze this visual input in relaxed, natural spoken English or Hinglish (no bullet lists or markdown) and respond to: $question"
-                        )
-                    }
+            val promptContent = content {
+                image(bitmap)
+                text(
+                    "You are ARC (pronounced as the Hindi word 'आर्क' / 'aark' — never spell out A-R-C letter-by-letter, " +
+                        "and in English speak it smoothly as 'aark'/'Arc' without spelling letters) assisting $userName. " +
+                        "Analyze this visual input in relaxed, natural spoken English or Hinglish (no bullet lists or markdown) and respond to: $question"
                 )
+            }
+            val response = withContext(Dispatchers.IO) {
+                FirebaseAiFailover.runWithFallback(primaryVisionModel, fallbackVisionModel) { model ->
+                    model.generateContent(promptContent)
+                }
             }
             val text = response.text?.trim().orEmpty()
             if (text.isBlank()) {
@@ -833,7 +860,7 @@ class GeminiLiveEngine(
         } catch (e: Exception) {
             Log.e(TAG, "Visual analysis failed", e)
             _engineState.value = if (liveSession != null) VoiceEngineState.LISTENING else VoiceEngineState.ERROR
-            Result.failure(e)
+            Result.failure(IllegalStateException(FirebaseAiFailover.formatFriendlyError(e), e))
         }
     }
 

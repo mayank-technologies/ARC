@@ -234,7 +234,10 @@ class ExternalApis(private val context: Context) {
     }
 
     private val hinglishNewsModel by lazy {
-        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-3.5-flash-lite")
+        com.example.ai.FirebaseAiFailover.createModel(
+            modelName = com.example.ai.FirebaseAiFailover.FALLBACK_MODEL,
+            thinkingLevel = com.google.firebase.ai.type.ThinkingLevel.MINIMAL
+        )
     }
 
     fun conditionInHinglish(condition: String): String = when (condition.lowercase()) {

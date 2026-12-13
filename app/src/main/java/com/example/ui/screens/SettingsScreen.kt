@@ -42,6 +42,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
@@ -87,8 +89,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -98,6 +102,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
+import com.example.core.inspectFirebaseDiagnostics
 import com.example.data.prefs.MaleVoicePreset
 import com.example.data.prefs.PersonalInfo
 import com.example.data.prefs.VoicePathStatus
@@ -285,12 +290,12 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                                 Text(
-                                    text = "Deep Bass Resonance",
+                                    text = "Optional Warm Bass Boost",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = ArcTextPrimary
                                 )
                                 Text(
-                                    text = "Lowers chest pitch & boosts warm sub-bass on mobile speakers.",
+                                    text = "Keep OFF for crisp Tony Stark JARVIS voice; turn ON for deeper bass.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = ArcTextSecondary
                                 )
@@ -317,7 +322,7 @@ fun SettingsScreen(
                                 .heightIn(min = 48.dp)
                                 .testTag("test_male_voice_button")
                         ) {
-                            Text("Test Deep Male Voice", color = ArcCyan, fontWeight = FontWeight.SemiBold)
+                            Text("Test JARVIS Voice", color = ArcCyan, fontWeight = FontWeight.SemiBold)
                         }
 
                         Spacer(Modifier.height(12.dp))
@@ -748,12 +753,75 @@ fun SettingsScreen(
                     }
                 }
 
+                // 6B) FIREBASE AI LOGIC & APP CHECK DIAGNOSTICS
+                item {
+                    val firebaseDiag = remember { inspectFirebaseDiagnostics(context) }
+                    @Suppress("DEPRECATION")
+                    val clipboardManager = LocalClipboardManager.current
+                    SettingsSectionCard(icon = Icons.Default.CloudDone, title = "Firebase AI & Mobile Diagnostics") {
+                        PermissionStatusLine("Firebase Initialized", firebaseDiag.firebaseInitialized)
+                        PermissionStatusLine("reCAPTCHA Site Key Bundled", firebaseDiag.hasRecaptchaKey)
+
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Project ID: ${firebaseDiag.projectId}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ArcTextSecondary
+                        )
+                        Text(
+                            text = "App Package: ${firebaseDiag.packageName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ArcTextSecondary
+                        )
+                        Text(
+                            text = "Build Mode: ${if (firebaseDiag.isDebugBuild) "Debug APK" else "Release APK"} • ${firebaseDiag.appCheckProviderLabel}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ArcCyan
+                        )
+
+                        firebaseDiag.localDebugSecret?.let { secret ->
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "Local App Check Debug Token: ${secret.take(8)}…${secret.takeLast(4)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ArcTextPrimary
+                            )
+                            Text(
+                                text = "If a sideloaded GitHub debug APK shows App Check 403 on your phone, register this token in Firebase Console -> App Check -> Manage debug tokens.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ArcTextSecondary
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(secret))
+                                    viewModel.postStatusMessage("App Check debug token copied")
+                                },
+                                border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("copy_appcheck_token_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentCopy,
+                                    contentDescription = null,
+                                    tint = ArcCyan,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Copy App Check Debug Token", color = ArcCyan, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
                 // 7) ABOUT & PRIVACY TRANSPARENCY
                 item {
                     SettingsSectionCard(icon = Icons.Default.PrivacyTip, title = "About ARC & Privacy") {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "• Cloud vs On-Device: Voice conversations and multimodal vision use Firebase AI Logic (Gemini Live / Gemini 3.8 Flash), with optional Anthropic Claude reasoning and ElevenLabs TTS fallback. Screen OCR, language detection, translation, reminders, and long-term memory are stored/processed locally on your device.",
+                                text = "• Cloud vs On-Device: Voice conversations and multimodal vision use Firebase AI Logic (Gemini Live / Gemini 4 Hydrogen with 3.5 Flash-Lite failover), with optional Anthropic Claude reasoning and ElevenLabs TTS fallback. Screen OCR, language detection, translation, reminders, and long-term memory are stored/processed locally on your device.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = ArcTextSecondary
                             )
